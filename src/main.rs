@@ -1,3 +1,4 @@
+mod act;
 mod agents;
 mod cli;
 mod inventory;
@@ -12,9 +13,13 @@ fn main() -> ExitCode {
     match args.as_slice() {
         ["list"] => cli::list(false),
         ["list", "--json"] => cli::list(true),
+        ["apply", requests @ ..] => cli::apply(requests),
         ["snapshot", "--json"] => cli::print_json(&sys::snapshot()),
         _ => {
-            eprintln!("usage: ramster list [--json]\n       ramster snapshot --json");
+            eprintln!(
+                "usage: ramster list [--json]\n       {}\n       ramster snapshot --json",
+                cli::APPLY_USAGE
+            );
             ExitCode::from(2)
         }
     }

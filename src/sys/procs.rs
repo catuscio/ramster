@@ -4,7 +4,7 @@ use std::mem::{MaybeUninit, offset_of, size_of};
 use std::path::PathBuf;
 use std::ptr;
 
-use crate::model::{Bytes, OwnProc, Pid, Proc, StartTime};
+use crate::model::{Bytes, OwnProc, Pid, Proc, ProcKey, StartTime};
 
 use super::{c_path, c_text, sysctl_value};
 
@@ -33,6 +33,32 @@ pub fn read() -> HashMap<Pid, Proc> {
             (proc.pid, proc)
         })
         .collect()
+}
+
+/// Whether `key` still names a live process: same pid, same start time, not a zombie.
+pub fn running(key: ProcKey) -> bool {
+    kinfo(key.pid.0).is_some_and(|k| k.p_stat != SZOMB && start(&k) == key.start)
+}
+
+fn kinfo(pid: c_int) -> Option<KinfoProc> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut out = MaybeUninit::<KinfoProc>::zeroed();
+    let mut size = size_of::<KinfoProc>();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            out.as_mut_ptr().cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == size_of::<KinfoProc>()).then(|| unsafe { out.assume_init() })
+}
+
+fn start(k: &KinfoProc) -> StartTime {
+    StartTime(k.p_starttime.tv_sec as u64)
 }
 
 /// The process table as `ps` reads it, zombies included; libproc's per-pid calls refuse zombies.
@@ -145,7 +171,7 @@ impl OwnReader {
         let pid = k.p_pid;
         let usage = rusage(pid)?;
         Some(OwnProc {
-            start: StartTime(k.p_starttime.tv_sec as u64),
+            start: start(k),
             tty: (k.e_tdev != NODEV)
                 .then(|| self.tty_name(k.e_tdev))
                 .flatten(),

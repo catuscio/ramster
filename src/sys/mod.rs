@@ -1,7 +1,11 @@
 mod gpu;
 mod host;
+mod kill;
 mod procs;
 mod zones;
+
+pub use kill::{Signal, signal};
+pub use procs::running;
 
 use std::ffi::{CStr, c_char};
 use std::mem::{MaybeUninit, size_of};

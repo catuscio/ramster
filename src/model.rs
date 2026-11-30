@@ -158,7 +158,7 @@ pub enum Kind {
     System,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Keep,
@@ -167,6 +167,13 @@ pub enum Action {
     Close,
     Restart,
     Quit,
+}
+
+/// The snake_case name, the same text `apply` takes and `--json` prints.
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(f)
+    }
 }
 
 impl Kind {
@@ -226,8 +233,10 @@ impl FromStr for ItemId {
         match scheme {
             "tree" => {
                 let (pid, start) = rest.split_once('@').ok_or_else(bad)?;
+                // kill(2) reads a pid of 0 or below as a process group or every process.
+                let pid = pid.parse().ok().filter(|&pid: &i32| pid > 0);
                 Ok(ItemId::Tree(ProcKey {
-                    pid: Pid(pid.parse().map_err(|_| bad())?),
+                    pid: Pid(pid.ok_or_else(bad)?),
                     start: StartTime(start.parse().map_err(|_| bad())?),
                 }))
             }

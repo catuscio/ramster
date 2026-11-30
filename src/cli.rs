@@ -1,16 +1,22 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::model::{Bytes, Inventory, Item, Kind, Protected};
+use serde::Serialize;
+
+use crate::act::{self, Outcome, Refusal, Request};
+use crate::model::{Action, Bytes, Inventory, Item, ItemId, Kind, Pid, Protected};
 use crate::{agents, inventory, sys};
 
 /// The two snapshots `list` compares, so CPU is a rate over this window.
 const CPU_WINDOW: Duration = Duration::from_millis(250);
 const SYSTEM_ROWS: usize = 8;
 const TITLE_CHARS: usize = 100;
+const DEFAULT_WAIT: Duration = Duration::from_secs(10);
+pub const APPLY_USAGE: &str = "ramster apply [--force] [--wait <secs>] [--json] <id>=<action> ...";
 
 pub fn list(json: bool) -> ExitCode {
     let started = Instant::now();
@@ -24,6 +30,134 @@ pub fn list(json: bool) -> ExitCode {
     } else {
         emit(|out| out.write_all(render(&inventory).as_bytes()))
     }
+}
+
+/// Exits 0 when every request is done, kept or refused as gone, 1 otherwise,
+/// and 2 without acting when any argument is wrong.
+pub fn apply(args: &[&str]) -> ExitCode {
+    let args = match ApplyArgs::parse(args) {
+        Ok(args) => args,
+        Err(why) => {
+            eprintln!("ramster apply: {why}\nusage: {APPLY_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let snapshot = sys::snapshot();
+    let inventory = inventory::build(&snapshot, None, &HashMap::new());
+    let decisions = act::plan(&inventory, &snapshot, &args.requests);
+    let outcomes = act::execute(&decisions, args.wait, args.force);
+    let reports: Vec<Report> = args
+        .requests
+        .iter()
+        .zip(outcomes)
+        .map(|(req, outcome)| Report {
+            id: &req.id,
+            action: req.action,
+            outcome,
+        })
+        .collect();
+    let printed = if args.json {
+        print_json(&reports)
+    } else {
+        emit(|out| {
+            reports
+                .iter()
+                .try_for_each(|r| writeln!(out, "{}", r.line(args.force)))
+        })
+    };
+    if printed != ExitCode::SUCCESS {
+        printed
+    } else if reports.iter().all(|r| {
+        matches!(
+            r.outcome,
+            Outcome::Done { .. }
+                | Outcome::Kept
+                | Outcome::Refused {
+                    reason: Refusal::Gone
+                }
+        )
+    }) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct ApplyArgs {
+    requests: Vec<Request>,
+    wait: Duration,
+    force: bool,
+    json: bool,
+}
+
+impl ApplyArgs {
+    fn parse(args: &[&str]) -> Result<Self, String> {
+        let mut parsed = ApplyArgs {
+            requests: Vec::new(),
+            wait: DEFAULT_WAIT,
+            force: false,
+            json: false,
+        };
+        let mut args = args.iter();
+        while let Some(&arg) = args.next() {
+            match arg {
+                "--force" => parsed.force = true,
+                "--json" => parsed.json = true,
+                "--wait" => {
+                    let secs = args.next().ok_or("--wait needs a number of seconds")?;
+                    let secs = secs
+                        .parse()
+                        .map_err(|_| format!("--wait takes whole seconds, not {secs:?}"))?;
+                    parsed.wait = Duration::from_secs(secs);
+                }
+                _ if arg.starts_with('-') => return Err(format!("unknown option {arg:?}")),
+                _ => parsed.requests.push(arg.parse()?),
+            }
+        }
+        if parsed.requests.is_empty() {
+            return Err("no requests".into());
+        }
+        let mut seen = HashSet::new();
+        if let Some(twice) = parsed.requests.iter().find(|r| !seen.insert(&r.id)) {
+            return Err(format!("{} is named more than once", twice.id));
+        }
+        Ok(parsed)
+    }
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    id: &'a ItemId,
+    action: Action,
+    #[serde(flatten)]
+    outcome: Outcome,
+}
+
+impl Report<'_> {
+    fn line(&self, forced: bool) -> String {
+        let head = format!("{} {}", self.id, self.action);
+        match &self.outcome {
+            Outcome::Done { pids: ended } => format!("{head}: done, signalled {}", pids(ended)),
+            Outcome::Survived { pids: alive } if forced => {
+                format!("{head}: survived, still running {}", pids(alive))
+            }
+            Outcome::Survived { pids: alive } => format!(
+                "{head}: survived, still running {} (--force sends SIGKILL)",
+                pids(alive)
+            ),
+            Outcome::Kept => format!("{head}: kept"),
+            Outcome::Refused { reason } => format!("{head}: refused, {reason}"),
+        }
+    }
+}
+
+fn pids(pids: &[Pid]) -> String {
+    if pids.is_empty() {
+        return "none".to_owned();
+    }
+    let pids: Vec<String> = pids.iter().map(|p| p.0.to_string()).collect();
+    pids.join(",")
 }
 
 pub fn print_json(value: &impl serde::Serialize) -> ExitCode {
@@ -176,4 +310,53 @@ fn fit(text: &str, max: usize) -> String {
     let head: String = chars[..head].iter().collect();
     let tail: String = chars[chars.len() - tail..].iter().collect();
     format!("{head} … {tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::ApplyArgs;
+
+    #[test]
+    fn reads_flags_anywhere_and_every_request() {
+        let args = ApplyArgs::parse(&[
+            "--json",
+            "tree:12@345=kill",
+            "--wait",
+            "3",
+            "app:Slack=keep",
+            "--force",
+        ])
+        .unwrap();
+        let requests: Vec<String> = args
+            .requests
+            .iter()
+            .map(|r| format!("{}={}", r.id, r.action))
+            .collect();
+        assert_eq!(requests, ["tree:12@345=kill", "app:Slack=keep"]);
+        assert_eq!(args.wait, Duration::from_secs(3));
+        assert!(args.force && args.json);
+
+        let plain = ApplyArgs::parse(&["group:zsh=keep"]).unwrap();
+        assert_eq!(plain.wait, Duration::from_secs(10));
+        assert!(!plain.force && !plain.json);
+    }
+
+    #[test]
+    fn rejects_the_whole_call_on_any_bad_argument() {
+        for bad in [
+            &[][..],
+            &["--json"],
+            &["nonsense"],
+            &["tree:12@345=kill", "nonsense"],
+            &["tree:12@345=kill", "--wait"],
+            &["tree:12@345=kill", "--wait", "-1"],
+            &["tree:12@345=kill", "--wait", "2.5"],
+            &["tree:12@345=kill", "--dry-run"],
+            &["tree:12@345=kill", "tree:12@345=keep"],
+        ] {
+            assert!(ApplyArgs::parse(bad).is_err(), "{bad:?}");
+        }
+    }
 }

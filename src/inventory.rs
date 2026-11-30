@@ -172,7 +172,7 @@ struct Node<'a> {
     label: String,
 }
 
-struct Tree<'a> {
+pub struct Tree<'a> {
     nodes: HashMap<Pid, Node<'a>>,
     kids: HashMap<Pid, Vec<Pid>>,
     /// The order `ps -ax` lists processes in (no tty first, then by tty, then pid).
@@ -187,7 +187,7 @@ struct Unit {
 }
 
 impl<'a> Tree<'a> {
-    fn new(snap: &'a Snapshot) -> Self {
+    pub fn new(snap: &'a Snapshot) -> Self {
         let home = snap.home.to_string_lossy();
         let tty = |p: &Proc| p.own.as_ref().and_then(|o| o.tty.clone());
         let mut procs: Vec<&Proc> = snap.procs.values().collect();
@@ -215,7 +215,7 @@ impl<'a> Tree<'a> {
     }
 
     /// `pid` first, then its parents up to the top of the table.
-    fn ancestors(&self, pid: Pid) -> Vec<Pid> {
+    pub fn ancestors(&self, pid: Pid) -> Vec<Pid> {
         let mut chain = Vec::new();
         let mut cur = pid;
         while let Some(node) = self.nodes.get(&cur) {
@@ -238,7 +238,7 @@ impl<'a> Tree<'a> {
     }
 
     /// `root` first, then its descendants breadth-first.
-    fn subtree(&self, root: Pid) -> Vec<Pid> {
+    pub fn subtree(&self, root: Pid) -> Vec<Pid> {
         let mut order = vec![root];
         let mut seen = HashSet::from([root]);
         let mut i = 0;
@@ -986,7 +986,15 @@ mod tests {
             "app:Google Chrome".parse::<ItemId>(),
             Ok(ItemId::App("Google Chrome".into()))
         );
-        for bad in ["tree:12", "tree:x@1", "app:", "group", "pid:12"] {
+        for bad in [
+            "tree:12",
+            "tree:x@1",
+            "tree:0@1",
+            "tree:-1@1",
+            "app:",
+            "group",
+            "pid:12",
+        ] {
             assert!(bad.parse::<ItemId>().is_err(), "{bad}");
         }
     }
