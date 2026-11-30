@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2024"
 # Let chains (`if let ... && let ...`) are stable from 1.88, which ratatui 0.30 needs too.
 rust-version = "1.88"
+description = "See what holds your Mac's memory, and clean it up from the terminal"
+license = "MIT"
+repository = "https://github.com/catuscio/ramster"
+readme = "README.md"
+keywords = ["macos", "memory", "tui", "process", "cli"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 libc = "0.2"

@@ -1,0 +1,213 @@
+<p align="center">
+  <img src="assets/logo.png" width="180" alt="A hamster holding a stick of RAM">
+</p>
+
+<h1 align="center">RAMster</h1>
+
+<p align="center">
+  See what holds your Mac's memory, and clean it up from the terminal.<br>
+  <a href="README.ko.md">한국어</a>
+</p>
+
+RAMster is one binary for macOS. It groups running processes into the things you think in: agent sessions, dev servers, build daemons, and apps. It shows how much memory each group holds, marks the groups that match your rules, and ends only the groups that you confirm.
+
+- A TUI for people and a CLI with JSON output for scripts and coding agents.
+- Rules decide what to suggest. There is no LLM and no network access.
+- No `sudo`. RAMster reads the kernel directly and starts no helper process to do so.
+
+```
+RAMster  RAM ████████████████ 23.9/24GB  wired 15.6  leak 12.2GB (+239MB/day)  swap 6.9G
+ Sessions 8.4G │ Dev 141M [1] │ Apps 9.8G │ System 3.3G
+╭────────────────────────────────────────────────────────────────────────────────╮
+│ action      what                                  age  ports    memory         │
+│ Dev servers                                                        48M         │
+│ [kill     ] shop-api  manage.py runserver :8000    7d  :8000       31M ████▌   │
+│ [         ] docs  vite --port 5173                 2h  :5173       17M ██▍     │
+│ Other dev processes                                                93M         │
+│ [         ] codex app-server daemon                4d              44M ██████  │
+╰────────────────────────────────────────────────────────────────────────────────╯
+╭ Release preview ───────────────────────────────────────── numbers are approximate╮
+│ ███████████████████░██████┃███████████████████████████████████████████████████ │
+│ demand 34.5G  RAM 24.0G  after cleaning 34.5G (-31M)                            │
+╰────────────────────────────────────────────────────────────────────────────────╯
+ space/←→ action  tab/1-4 tabs  / filter  K/C always  enter run  q quit  g graphs
+```
+
+## Install
+
+RAMster needs macOS on Apple silicon.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/catuscio/ramster/main/install.sh | sh
+```
+
+The script downloads the latest release, checks its SHA-256, and puts `ramster` in `~/.local/bin`. Set `RAMSTER_INSTALL_DIR` to use another directory.
+
+To build from source instead, install Rust 1.88 or later and run:
+
+```sh
+cargo install --git https://github.com/catuscio/ramster
+```
+
+## Clean up in the TUI
+
+Run `ramster` in a terminal.
+
+Rows that match a rule are already chosen when the TUI opens. Change any row, press **Enter**, read the confirmation, and press **y**. RAMster then leaves the TUI, runs the chosen actions, and prints each result with the memory numbers before and after.
+
+| Key | What it does |
+|---|---|
+| `Tab`, `Shift-Tab`, `1`–`4` | Switch between Sessions, Dev, Apps, and System |
+| `↑` `↓`, `j` `k` | Move |
+| `Space` | Switch the row between keep and its first action |
+| `←` `→`, `h` `l` | Step through the actions the row allows |
+| `/` | Filter every tab by title, command, or id |
+| `a` | Show rows under 50 MB |
+| `K`, `C` | Always keep, or always clean, the thing on this row |
+| `g`, `[` `]` | Show or hide the graphs, and change the time window |
+| `Enter`, then `y` | Confirm and run |
+| `q` | Leave without doing anything |
+
+The confirmation marks each row `rule` or `hand`, so you can see which rows a rule chose for you.
+
+## What RAMster lists
+
+| Tab | Holds | Actions |
+|---|---|---|
+| Sessions | Claude Code and Codex sessions, each with its child processes | keep, close |
+| Dev | Dev servers (anything that listens on a port), Gradle and Kotlin daemons, other dev processes | keep, kill |
+| Apps | Apps, each with its helper processes | keep, restart, quit |
+| System | Everything else that you own | none |
+
+- **kill** sends SIGTERM to the whole process tree, root first, then waits. `--force` sends SIGKILL to what remains.
+- **quit** asks the app to quit the way the Dock does, so the app can save. RAMster never signals an app, even with `--force`.
+- **restart** quits the app, then opens it again in the background.
+- **close** ends the session's process tree. You can resume the session later with `claude --resume <session id>`.
+
+RAMster refuses to act on the session it runs in, on system apps such as Finder, Dock, and loginwindow, and on anything that another user owns.
+
+## Rules
+
+A rule preselects an action. You still confirm it.
+
+| Rule | Default | Setting |
+|---|---|---|
+| Kill a Gradle or Kotlin daemon that uses less CPU than this | 1% | `daemon_max_cpu_pct` |
+| Kill a dev server that has no terminal and is at least this old | 24 hours | `dev_server_min_age_hours` |
+| Restart a messenger app that holds at least this much | 1 GB | `messenger_min_gb`, `messengers` |
+
+The file also holds `agent_idle_days`. That setting is for session hibernation, which is not in this release.
+
+The settings live in `~/.config/ramster/config.toml`. RAMster creates the file the first time you press `K` or `C`. A missing file means the defaults.
+
+Two lists override the thresholds. **Keep always** protects a thing from every rule. **Clean always** selects it every time. Each entry is a key that stays the same when the thing restarts, such as `app:Slack` or `dev:~/work/shop-api::manage.py runserver :8000`.
+
+```sh
+ramster rule list
+ramster rule keep 'dev:~/work/shop-api::manage.py runserver :8000'
+ramster rule clean app:Slack
+ramster rule forget app:Slack
+```
+
+RAMster rewrites the whole file when a rule changes, so comments in the file are lost.
+
+## Command line
+
+Every command that the TUI runs is also a command.
+
+```sh
+ramster list                      # the same groups as text
+ramster list --json               # ids, kinds, keys, footprints, and what the rules chose
+ramster apply --dry-run tree:4121@1796042920=kill
+ramster apply app:Slack=restart tree:4121@1796042920=kill
+ramster sample                    # record one line of history
+```
+
+An id comes from `ramster list`. `tree:<pid>@<start>` names a process tree by its root's pid and start time. RAMster checks both before every signal, so an id cannot hit a process that reused the pid.
+
+`ramster apply` parses every request before it acts. If one argument is malformed, nothing runs.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Every request ended what it named, was `keep`, or named something already gone |
+| 1 | A request was refused, or a process survived |
+| 2 | Usage error or unreadable config. Nothing ran |
+
+With `--json`, each result has an `outcome` (`done`, `kept`, `survived`, `refused`, or `would_run` in a dry run) and, for a refusal, a `reason`:
+
+| Reason | Meaning |
+|---|---|
+| `gone` | Nothing by this id is running |
+| `stale` | The pid now belongs to another process |
+| `not_an_item` | The process exists but is a member of an item, not an item |
+| `not_allowed` | This kind of item does not take that action |
+| `current_session` | The item holds the session that RAMster runs in |
+| `not_ours` | The item belongs to the system or to another user |
+| `unsupported` | The action cannot run on this item |
+| `not_sent` | The quit request could not be sent to the app |
+
+## The graphs
+
+The TUI draws **memory demand**, not the percentage that a menu bar monitor shows. Demand is the kernel's wired memory plus the footprint of every process you own. It is what the system must hold somewhere, in RAM or in swap.
+
+Demand is the honest number for this job. A process that has been idle for days sits mostly in swap, so ending it barely moves the used percentage. It moves demand by exactly its footprint.
+
+- **Release preview** stacks demand by category and marks the part that the chosen rows would release. A marker shows the size of your RAM.
+- **Memory held now** places each running process at the time it started. The chart shows when today's memory was taken. The chart is a reconstruction from start times and current footprints, not recorded history.
+- Dots on the chart are measured samples. RAMster records one each time it runs, in `~/.local/state/ramster/history.jsonl`. It installs no background collector. To sample on a schedule, call `ramster sample` from launchd or cron.
+
+## The `leak` in the header
+
+Some macOS 26 versions leak about 1 KiB of wired kernel memory each time a script that starts with `#!` runs. The memory sits in the kernel zone `data.kalloc.1024` and only a restart frees it. A machine that runs many agent tools can lose several hundred megabytes a day. [This write-up](https://photon.codes/blog/we-found-a-kernel-memory-leak-in-macos-that-any-shell-script-can-trigger) describes the leak.
+
+RAMster shows the size of that zone and its growth per day when the zone holds 1 GiB or more. No process owns that memory, so no clean-up releases it. When the number is large, restart.
+
+## Agent sessions
+
+RAMster reads a session's title, its state, and the time of its last message from the files that Claude Code keeps under `~/.claude`.
+
+## Coming next
+
+- Hibernate an idle agent session in [cmux](https://cmux.com): stop the agent, keep the tab, and resume when you open the tab.
+- `ramster reboot` and `ramster restore`: clean up, restart the Mac, and bring back what was not cleaned.
+
+## What RAMster will not do
+
+- It does not use `sudo`, and it has no network code.
+- It starts no other process, not even to read the system.
+- It does not end anything that you did not confirm.
+- It does not signal an app, the session it runs in, a system app, or another user's process.
+
+The compiler enforces two of these. `unsafe` code is denied outside `src/sys`, and clippy rejects `std::process::Command` everywhere.
+
+## Files
+
+| Path | What it holds |
+|---|---|
+| `~/.config/ramster/config.toml` | Thresholds and the keep and clean lists. `RAMSTER_CONFIG` overrides the path |
+| `~/.local/state/ramster/history.jsonl` | One measured sample per line. `RAMSTER_STATE_DIR` overrides the directory |
+
+## Build and check
+
+```sh
+cargo build --release
+cargo test --release
+cargo clippy --all-targets -- -D warnings
+```
+
+The scripts in `scripts/` check the real binary on a real Mac. They start their own test processes, end only those processes, and run every rule under a config that matches nothing.
+
+```sh
+python3 scripts/check_apply.py
+```
+
+## Uninstall
+
+```sh
+rm ~/.local/bin/ramster
+rm -rf ~/.config/ramster ~/.local/state/ramster
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
