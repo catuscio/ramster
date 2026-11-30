@@ -2,6 +2,8 @@
 name = "ramster"
 version = "0.1.0"
 edition = "2024"
+# Let chains (`if let ... && let ...`) are stable from 1.88, which ratatui 0.30 needs too.
+rust-version = "1.88"
 
 [dependencies]
 libc = "0.2"
@@ -9,3 +11,18 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.2.3"
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+undocumented_unsafe_blocks = "warn"
+
+# Panics keep unwinding: the terminal guard restores the screen as one unwinds.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

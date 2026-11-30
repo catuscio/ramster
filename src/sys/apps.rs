@@ -71,37 +71,50 @@ const LAUNCH_ASYNC: u32 = 0x0001_0000;
 /// can save its work or ask to; sent only while `key` still names the
 /// process, as `signal` does. Returns whether the request went out: no when
 /// the process is gone or is not an app the system launched.
+#[must_use = "an app whose quit request did not go out is still running"]
 pub fn quit_app(main: ProcKey) -> bool {
-    if main.pid.0 <= 0 || !running(main) {
+    if !running(main) {
         return false;
     }
-    // SAFETY: each pointer is cast to the method's signature in
-    // NSRunningApplication.h; BOOL is read as one signed byte, which fits
-    // both its arm64 (`bool`) and x86_64 (`signed char`) form. The pool
-    // releases the autoreleased instance before returning.
-    unsafe {
-        let pool = objc_autoreleasePoolPush();
+    // SAFETY: `objc_msgSend` is called only through a pointer typed as the
+    // receiving method's own signature, as each is in NSRunningApplication.h.
+    // BOOL comes back as one signed byte, which fits both its arm64 (`bool`)
+    // and its x86_64 (`signed char`) form.
+    let (with_pid, terminate) = unsafe {
         let with_pid: unsafe extern "C" fn(Id, Sel, libc::pid_t) -> Id =
             transmute(objc_msgSend as unsafe extern "C" fn());
         let terminate: unsafe extern "C" fn(Id, Sel) -> i8 =
             transmute(objc_msgSend as unsafe extern "C" fn());
-        let class = (&raw const RUNNING_APPLICATION).cast_mut();
-        let app = with_pid(
-            class,
+        (with_pid, terminate)
+    };
+    // SAFETY: both names are NUL-terminated C strings; the runtime copies them.
+    let (by_pid, quit) = unsafe {
+        (
             sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()),
-            main.pid.0,
-        );
-        let sent = !app.is_null() && terminate(app, sel_registerName(c"terminate".as_ptr())) != 0;
-        objc_autoreleasePoolPop(pool);
-        sent
-    }
+            sel_registerName(c"terminate".as_ptr()),
+        )
+    };
+    let class = (&raw const RUNNING_APPLICATION).cast_mut();
+    // SAFETY: pushing a pool has no precondition; it is popped below.
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    // SAFETY: `class` is the NSRunningApplication class object, which
+    // answers this class method with an autoreleased instance or nil.
+    let app = unsafe { with_pid(class, by_pid, main.pid.0) };
+    // SAFETY: `app` is not nil, checked first, and the pool keeps it alive.
+    let sent = !app.is_null() && unsafe { terminate(app, quit) } != 0;
+    // SAFETY: `pool` is the one pushed above, popped once; it releases `app`.
+    unsafe { objc_autoreleasePoolPop(pool) };
+    sent
 }
 
 /// Opens the app at `bundle` without bringing it to the front or adding it
 /// to Recents, and returns once it starts launching. Returns whether
 /// LaunchServices took the request.
+#[must_use = "an app LaunchServices did not take is not opening"]
 pub fn open_app(bundle: &Path) -> bool {
     let path = bundle.as_os_str().as_bytes();
+    // SAFETY: `path` holds the `path.len()` bytes the call is told of; a null
+    // allocator is the default one.
     let url = unsafe {
         CFURLCreateFromFileSystemRepresentation(ptr::null(), path.as_ptr(), path.len() as isize, 1)
     };
@@ -115,7 +128,10 @@ pub fn open_app(bundle: &Path) -> bool {
         launch_flags: LAUNCH_DONT_SWITCH | LAUNCH_DONT_ADD_TO_RECENTS | LAUNCH_ASYNC,
         async_ref_con: ptr::null_mut(),
     };
+    // SAFETY: `spec` has the layout `LSOpen.h` declares, asserted above, and
+    // holds a live URL; a null `launched` asks for no URL back.
     let status = unsafe { LSOpenFromURLSpec(&spec, ptr::null_mut()) };
+    // SAFETY: `url` came from a Create call, checked not null, released once.
     unsafe { CFRelease(url) };
     status == 0
 }

@@ -5,11 +5,11 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct Pid(pub i32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct StartTime(pub u64);
 
@@ -23,17 +23,18 @@ pub struct ProcKey {
 #[serde(transparent)]
 pub struct Bytes(pub u64);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Proc {
     pub pid: Pid,
     pub ppid: Pid,
     pub uid: u32,
     pub comm: String,
     pub path: Option<PathBuf>,
+    /// `Some` only when the process belongs to this uid and is not a zombie.
     pub own: Option<OwnProc>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct OwnProc {
     pub start: StartTime,
     pub tty: Option<String>,
@@ -44,7 +45,7 @@ pub struct OwnProc {
     pub listen_ports: Vec<u16>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Host {
     pub ram: Bytes,
     pub wired: Bytes,
@@ -56,19 +57,19 @@ pub struct Host {
     pub gpu_alloc: Option<Bytes>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Zone {
     pub name: String,
     pub elem_size: u64,
     pub in_use: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     pub taken_at_ms: u64,
     pub home: PathBuf,
     pub me: Pid,
-    #[serde(with = "procs_by_pid")]
+    #[serde(serialize_with = "procs_by_pid::serialize")]
     pub procs: HashMap<Pid, Proc>,
     pub host: Host,
     pub zones: Vec<Zone>,
@@ -77,7 +78,7 @@ pub struct Snapshot {
 mod procs_by_pid {
     use std::collections::HashMap;
 
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Serialize, Serializer};
 
     use super::{Pid, Proc};
 
@@ -87,17 +88,12 @@ mod procs_by_pid {
         list.serialize(s)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<HashMap<Pid, Proc>, D::Error> {
-        let list = Vec::<Proc>::deserialize(d)?;
-        Ok(list.into_iter().map(|p| (p.pid, p)).collect())
-    }
-
     #[cfg(test)]
     mod tests {
         use crate::model::{Bytes, Host, Pid, Proc, Snapshot};
 
         #[test]
-        fn procs_are_a_pid_sorted_array_that_reads_back_into_the_map() {
+        fn procs_are_a_pid_sorted_array() {
             let proc = |pid| Proc {
                 pid: Pid(pid),
                 ppid: Pid(1),
@@ -136,12 +132,6 @@ mod procs_by_pid {
             assert_eq!(pids, [2, 41, 300]);
             assert_eq!(json["me"], 42);
             assert_eq!(json["host"]["ram"], 1);
-
-            let back: Snapshot = serde_json::from_value(json).unwrap();
-            let mut keys: Vec<i32> = back.procs.keys().map(|p| p.0).collect();
-            keys.sort();
-            assert_eq!(keys, [2, 41, 300]);
-            assert_eq!(back.procs[&Pid(41)].pid, Pid(41));
         }
     }
 }
@@ -169,6 +159,40 @@ pub enum Action {
     Quit,
 }
 
+impl Action {
+    /// Every action, in declaration order.
+    #[cfg(test)]
+    pub const ALL: [Action; 6] = [
+        Action::Keep,
+        Action::Kill,
+        Action::Hibernate,
+        Action::Close,
+        Action::Restart,
+        Action::Quit,
+    ];
+}
+
+/// A new kind or action fails these matches until `Kind::ALL` or
+/// `Action::ALL` lists it too.
+const _: fn(Kind, Action) = |kind, action| {
+    match kind {
+        Kind::AgentSession
+        | Kind::DevServer
+        | Kind::Daemon
+        | Kind::Other
+        | Kind::App
+        | Kind::System => {}
+    }
+    match action {
+        Action::Keep
+        | Action::Kill
+        | Action::Hibernate
+        | Action::Close
+        | Action::Restart
+        | Action::Quit => {}
+    }
+};
+
 /// The snake_case name, the same text `apply` takes and `--json` prints.
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -177,6 +201,17 @@ impl fmt::Display for Action {
 }
 
 impl Kind {
+    /// Every kind, in declaration order.
+    #[cfg(test)]
+    pub const ALL: [Kind; 6] = [
+        Kind::AgentSession,
+        Kind::DevServer,
+        Kind::Daemon,
+        Kind::Other,
+        Kind::App,
+        Kind::System,
+    ];
+
     pub const fn actions(self) -> &'static [Action] {
         match self {
             Kind::AgentSession => &[Action::Keep, Action::Hibernate, Action::Close],
@@ -208,7 +243,7 @@ impl fmt::Display for ItemId {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct BadItemId(pub String);
+pub struct BadItemId(String);
 
 impl fmt::Display for BadItemId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -289,7 +324,7 @@ impl fmt::Display for ItemKey {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct BadItemKey(pub String);
+pub struct BadItemKey(String);
 
 impl fmt::Display for BadItemKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -350,10 +385,46 @@ pub enum Protected {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct AgentMeta {
     pub session_id: Option<String>,
-    pub status: Option<String>,
+    pub status: Option<AgentStatus>,
     pub status_since: Option<u64>,
     pub last_message_at: Option<u64>,
     pub title: Option<String>,
+}
+
+/// A session's status, read once from the text Claude Code records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentStatus {
+    Busy,
+    Idle,
+    /// A status this version does not know, kept as Claude Code wrote it.
+    Other(String),
+}
+
+impl From<String> for AgentStatus {
+    fn from(text: String) -> Self {
+        match text.as_str() {
+            "busy" => AgentStatus::Busy,
+            "idle" => AgentStatus::Idle,
+            _ => AgentStatus::Other(text),
+        }
+    }
+}
+
+/// The text Claude Code records, which `list --json` prints.
+impl fmt::Display for AgentStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            AgentStatus::Busy => "busy",
+            AgentStatus::Idle => "idle",
+            AgentStatus::Other(text) => text,
+        })
+    }
+}
+
+impl Serialize for AgentStatus {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
 }
 
 /// What quitting and reopening an app needs.
@@ -440,7 +511,20 @@ pub struct Inventory {
 
 #[cfg(test)]
 mod tests {
-    use super::ItemKey;
+    use super::{AgentStatus, ItemKey};
+
+    #[test]
+    fn an_agent_status_prints_the_text_it_was_read_from() {
+        for (text, status) in [
+            ("busy", AgentStatus::Busy),
+            ("idle", AgentStatus::Idle),
+            ("waiting", AgentStatus::Other("waiting".into())),
+            ("Busy", AgentStatus::Other("Busy".into())),
+        ] {
+            assert_eq!(AgentStatus::from(text.to_owned()), status, "{text}");
+            assert_eq!(serde_json::to_value(&status).unwrap(), text);
+        }
+    }
 
     #[test]
     fn item_keys_round_trip_through_text() {

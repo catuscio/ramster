@@ -108,7 +108,7 @@ fn pick(
     let _ = history::append_if_due(history, &held::sample(&snapshot, &inventory));
     let samples = history::read(history).unwrap_or_default();
     let mut state = State::new(snapshot, inventory, rules, terminal.size()?);
-    update(&mut state, Event::Samples(samples));
+    let _ = update(&mut state, Event::Samples(samples));
     let mut due = Instant::now() + REFRESH;
     loop {
         terminal.draw(|frame| view::view(&state, theme, frame))?;
@@ -127,7 +127,7 @@ fn pick(
             Effect::Refresh => {
                 due = Instant::now() + REFRESH;
                 let event = refresh(&state.snapshot);
-                update(&mut state, event);
+                let _ = update(&mut state, event);
             }
             Effect::Pin(key, pin) => {
                 let saved = config::load(path).and_then(|mut rules| {
@@ -135,7 +135,7 @@ fn pick(
                     config::save(path, &rules)
                 });
                 if let Err(e) = saved {
-                    update(&mut state, Event::Failed(e.to_string()));
+                    let _ = update(&mut state, Event::Failed(e.to_string()));
                 }
             }
             Effect::Quit => return Ok(None),
@@ -148,7 +148,7 @@ fn pick(
 fn refresh(prev: &Snapshot) -> Event {
     let snapshot = sys::snapshot();
     let inventory = inventory::build(&snapshot, Some(prev), &agents::read(&snapshot));
-    Event::Refresh(snapshot, inventory)
+    Event::Refresh(Box::new(snapshot), inventory)
 }
 
 /// Runs `requests` through the same `plan` and `execute` as `apply`, on a
@@ -195,7 +195,7 @@ fn summary(before: &Host, after: &Host, (count, bytes): (usize, Bytes)) -> Strin
         "{}{}ended   {}, {} footprint\n",
         line("before", before),
         line("after", after),
-        view::processes(count),
+        show::processes(count),
         size(bytes),
     )
 }

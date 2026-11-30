@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
 
-use crate::act::{self, Decision, Refusal, Request};
+use crate::act::{self, Refusal, Request};
 use crate::held::Window;
 use crate::model::{Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Sample, Snapshot};
 use crate::rules::{self, Pin, Rules};
@@ -19,7 +19,7 @@ pub const CHROME: u16 = 7;
 /// List lines the panel leaves at the least.
 const LIST_MIN: u16 = 8;
 /// The release preview's rows, with its borders.
-pub const PREVIEW: u16 = 6;
+const PREVIEW: u16 = 6;
 const CHART_MIN: u16 = 8;
 const CHART_MAX: u16 = 20;
 /// Below this width the panel is left out.
@@ -134,8 +134,9 @@ pub enum By {
 
 pub enum Event {
     Key(KeyEvent),
-    /// A listing nothing has preselected yet.
-    Refresh(Snapshot, Inventory),
+    /// A listing nothing has preselected yet. The snapshot is boxed so the
+    /// other events do not take its size.
+    Refresh(Box<Snapshot>, Inventory),
     Resize(Size),
     /// The history's samples, read once the screen opens.
     Samples(Vec<Sample>),
@@ -144,6 +145,7 @@ pub enum Event {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "a quit or a run the caller drops never happens"]
 pub enum Effect {
     None,
     /// Take a new snapshot now.
@@ -235,7 +237,7 @@ pub fn update(state: &mut State, event: Event) -> Effect {
     let effect = match event {
         Event::Key(key) => state.key(key),
         Event::Refresh(snapshot, inventory) => {
-            state.replace(snapshot, inventory);
+            state.replace(*snapshot, inventory);
             Effect::None
         }
         Event::Resize(size) => {
@@ -420,17 +422,14 @@ impl State {
                 item,
                 action: choice.action,
                 by: choice.by,
-                result: match decision {
-                    Decision::Run { targets, .. } => {
-                        let footprint = targets
-                            .iter()
-                            .filter_map(|k| self.snapshot.procs.get(&k.pid)?.own.as_ref())
-                            .map(|own| own.footprint.0)
-                            .sum();
-                        Ok((targets.len(), Bytes(footprint)))
-                    }
-                    Decision::Refused { reason } => Err(reason),
-                },
+                result: decision.targets().map(|targets| {
+                    let footprint = targets
+                        .iter()
+                        .filter_map(|k| self.snapshot.procs.get(&k.pid)?.own.as_ref())
+                        .map(|own| own.footprint.0)
+                        .sum();
+                    (targets.len(), Bytes(footprint))
+                }),
             })
             .collect()
     }
@@ -501,8 +500,8 @@ impl State {
             KeyCode::Left | KeyCode::Char('h') => self.cycle(false),
             KeyCode::Right | KeyCode::Char('l') => self.cycle(true),
             KeyCode::Enter => self.mode = Mode::Confirm,
-            KeyCode::Tab => self.turn(1),
-            KeyCode::BackTab => self.turn(Tab::ALL.len() - 1),
+            KeyCode::Tab => self.show(self.tab.turn(1)),
+            KeyCode::BackTab => self.show(self.tab.turn(Tab::ALL.len() - 1)),
             KeyCode::Char(digit) if digit.is_ascii_digit() => {
                 if let Some(tab) = Tab::keyed(digit) {
                     self.show(tab);
@@ -513,11 +512,6 @@ impl State {
             code => self.navigate(code),
         }
         Effect::None
-    }
-
-    /// The tab `steps` places on in `Tab::ALL`, wrapping.
-    fn turn(&mut self, steps: usize) {
-        self.show(Tab::ALL[(self.tab as usize + steps) % Tab::ALL.len()]);
     }
 
     /// Tabs wait while a filter shows all of them.
@@ -732,7 +726,7 @@ impl State {
 mod tests {
     use ratatui::crossterm::event::KeyCode;
 
-    use crate::act::{self, Request};
+    use crate::act::Request;
     use crate::held::Window;
     use crate::model::{Action, Bytes, ItemId, ItemKey, Kind, Pid};
     use crate::rules::Pin;
@@ -829,34 +823,37 @@ mod tests {
         seen
     }
 
+    /// A session offers keep and close while hibernate is not built.
     #[test]
     fn space_toggles_and_arrows_cycle_through_the_built_actions_only() {
-        let built = |kind: Kind| -> Vec<Action> {
-            let all = kind.actions().iter().copied();
-            all.filter(|&a| act::built(a)).collect()
-        };
         let mut s = tall();
         assert_eq!(s.cursor(), Some(&tree(300)), "starts on the largest row");
-        let session = built(Kind::AgentSession);
-        assert!(session.len() > 1 && session[0] == Action::Keep);
-        press(&mut s, &[KeyCode::Char(' ')]);
-        assert_eq!(s.choice(&tree(300)), session[1]);
-        press(&mut s, &[KeyCode::Char(' ')]);
-        assert_eq!(s.choice(&tree(300)), Action::Keep);
-        for &action in session[1..].iter().chain([&Action::Keep]) {
-            press(&mut s, &[KeyCode::Right]);
-            assert_eq!(
-                s.choice(&tree(300)),
-                action,
-                "right walks the actions and wraps"
-            );
+        let mut seen = Vec::new();
+        for code in [
+            KeyCode::Char(' '),
+            KeyCode::Char(' '),
+            KeyCode::Right,
+            KeyCode::Right,
+            KeyCode::Left,
+            KeyCode::Char('l'),
+            KeyCode::Char('h'),
+        ] {
+            press(&mut s, &[code]);
+            seen.push(s.choice(&tree(300)));
         }
-        press(&mut s, &[KeyCode::Left]);
-        assert_eq!(s.choice(&tree(300)), *session.last().unwrap());
-        press(&mut s, &[KeyCode::Char('l')]);
-        assert_eq!(s.choice(&tree(300)), Action::Keep);
-        press(&mut s, &[KeyCode::Char('h')]);
-        assert_eq!(s.choice(&tree(300)), *session.last().unwrap());
+        assert_eq!(
+            seen,
+            [
+                Action::Close,
+                Action::Keep,
+                Action::Close,
+                Action::Keep,
+                Action::Close,
+                Action::Keep,
+                Action::Close,
+            ],
+            "space toggles, the arrows walk the actions and wrap"
+        );
 
         go_to(&mut s, &tree(200));
         press(&mut s, &[KeyCode::Right]);
@@ -864,8 +861,7 @@ mod tests {
 
         go_to(&mut s, &app("Chat"));
         press(&mut s, &[KeyCode::Char(' ')]);
-        let first = built(Kind::App).get(1).copied().unwrap_or(Action::Keep);
-        assert_eq!(s.choice(&app("Chat")), first, "only what act has built");
+        assert_eq!(s.choice(&app("Chat")), Action::Restart);
     }
 
     #[test]
@@ -1308,7 +1304,7 @@ mod tests {
             (&dev("~/mail", "worker --queue mail"), Pin::Clean),
         ]);
         let (snapshot, inventory) = listing(grown.clone());
-        update(&mut s, Event::Refresh(snapshot, inventory));
+        let _ = update(&mut s, Event::Refresh(Box::new(snapshot), inventory));
 
         assert_eq!(s.tab, Tab::Dev);
         assert_eq!(
@@ -1340,7 +1336,7 @@ mod tests {
         press(&mut s, &[KeyCode::Char('2')]);
         grown.retain(|p| p.pid.0 != 460);
         let (snapshot, inventory) = listing(grown);
-        update(&mut s, Event::Refresh(snapshot, inventory));
+        let _ = update(&mut s, Event::Refresh(Box::new(snapshot), inventory));
         assert_eq!(
             s.cursor(),
             Some(&tree(470)),
@@ -1363,16 +1359,10 @@ mod tests {
             },
             "the server's key is on the clean list"
         );
-        let session = s.inventory.items.iter().find(|i| i.id == tree(300));
-        let hibernates = act::runs_on(session.unwrap(), Action::Hibernate);
         assert_eq!(
             s.choice(&tree(300)),
-            if hibernates {
-                Action::Hibernate
-            } else {
-                Action::Keep
-            },
-            "idle 4 days past a 1 day threshold: hibernate, never close"
+            Action::Keep,
+            "idle 4 days past a 1 day threshold asks to hibernate, not built yet: never close"
         );
         assert_eq!(s.choice(&tree(400)), Action::Keep, "no rule matches it");
     }
@@ -1417,7 +1407,7 @@ mod tests {
         );
         assert!(s.rules.pins.is_empty());
 
-        update(&mut s, Event::Failed("cannot write".into()));
+        let _ = update(&mut s, Event::Failed("cannot write".into()));
         assert_eq!(s.notice.as_deref(), Some("cannot write"));
         press(&mut s, &[KeyCode::Down]);
         assert_eq!(s.notice, None, "a key clears it");
@@ -1454,7 +1444,7 @@ mod tests {
 
         assert_eq!(press(&mut s, &[KeyCode::Enter]), [Effect::None]);
         assert_eq!(s.mode, Mode::Confirm);
-        let pending: Vec<(ItemId, Action, Result<(usize, Bytes), _>)> = s
+        let pending: Vec<_> = s
             .pending()
             .into_iter()
             .map(|p| (p.item.id.clone(), p.action, p.result))
@@ -1516,7 +1506,7 @@ mod tests {
         let mut gone = procs();
         gone.retain(|p| p.pid.0 != 300);
         let (snapshot, inventory) = listing(gone);
-        update(&mut s, Event::Refresh(snapshot, inventory));
+        let _ = update(&mut s, Event::Refresh(Box::new(snapshot), inventory));
         assert_eq!(s.mode, Mode::Browse);
     }
 
@@ -1647,7 +1637,7 @@ mod tests {
         );
         assert!(on_screen(&s));
 
-        update(&mut s, Event::Resize(size(2)));
+        let _ = update(&mut s, Event::Resize(size(2)));
         assert!(on_screen(&s) || s.height() == 0);
         assert_eq!(
             press(&mut s, &[KeyCode::PageDown, KeyCode::Down]),

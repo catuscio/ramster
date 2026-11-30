@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::model::{
-    Action, AgentMeta, AppMeta, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Leak, OwnProc, Pid,
-    Proc, ProcKey, Protected, Snapshot, Zone,
+    Action, AgentMeta, AgentStatus, AppMeta, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Leak,
+    OwnProc, Pid, Proc, ProcKey, Protected, Snapshot, Zone,
 };
 use crate::title::dev_command;
 
@@ -27,9 +27,11 @@ const DAEMON_MARKERS: &[&str] = &["GradleDaemon", "KotlinCompileDaemon"];
 const LEAK_ZONES: &[&str] = &["data.kalloc.1024", "data_shared.kalloc.1024"];
 const LEAK_FLOOR: u64 = 1 << 30;
 const DAY_SECS: u64 = 86_400;
-/// Apps the system runs, such as Finder, Dock and loginwindow; quitting
-/// loginwindow logs the user out.
-const SYSTEM_APPS: &str = "/System/Library/";
+/// Where the apps the system runs live: Finder, Dock and loginwindow
+/// (quitting loginwindow logs the user out) under the first, and what Apple
+/// ships outside the sealed system volume, such as XProtect, under the
+/// second.
+const SYSTEM_APPS: [&str; 2] = ["/System/Library/", "/Library/Apple/System/Library/"];
 
 pub fn build(
     now: &Snapshot,
@@ -90,8 +92,8 @@ enum Class {
     System,
 }
 
-/// ram.py's `classify`: the class, the label that names an app or system
-/// bucket, and an app's bundle folder.
+/// The class, the label that names an app or system bucket, and an app's
+/// bundle folder.
 fn classify(p: &Proc, home: &str) -> (Class, String, Option<PathBuf>) {
     if p.pid == Pid(0) {
         return (Class::System, "kernel_task".to_owned(), None);
@@ -121,7 +123,7 @@ fn classify(p: &Proc, home: &str) -> (Class, String, Option<PathBuf>) {
     (class, label.to_owned(), folder)
 }
 
-/// ram.py's `comm`: `ps` prints argv[0], or the kernel's short name when argv is unreadable.
+/// The name `ps` prints: argv[0], or the kernel's short name when argv is unreadable.
 fn comm(p: &Proc) -> &str {
     p.own
         .as_ref()
@@ -277,7 +279,8 @@ impl<'a> Tree<'a> {
         order
     }
 
-    /// ram.py's `host_of`: the terminal app, tmux, or launchd that holds the tree.
+    /// The terminal app, tmux, or launchd that holds the tree: the nearest
+    /// parent that is a multiplexer or not a shell.
     fn host_of(&self, pid: Pid) -> String {
         self.parents(pid)
             .find(|n| MUX.contains(&n.label.as_str()) || n.class != Class::Shell)
@@ -290,8 +293,8 @@ impl<'a> Tree<'a> {
             .is_none_or(|n| n.class != Class::Dev)
     }
 
-    /// ram.py's units: Claude sessions own their whole tree, then dev roots own
-    /// what is left of theirs. Returns the units and the unclaimed processes.
+    /// Claude sessions own their whole tree, then dev roots own what is left
+    /// of theirs. Returns the units and the unclaimed processes.
     fn group(&self) -> (Vec<Unit>, Vec<Pid>) {
         let mut claimed = HashSet::new();
         let mut units = Vec::new();
@@ -428,7 +431,7 @@ impl Ctx<'_> {
         let idle_since = agent.as_ref().and_then(|a| {
             a.last_message_at.or(a
                 .status_since
-                .filter(|_| a.status.as_deref() == Some("idle")))
+                .filter(|_| a.status == Some(AgentStatus::Idle)))
         });
         Some(Item {
             id: ItemId::Tree(ProcKey {
@@ -493,9 +496,11 @@ impl Ctx<'_> {
     /// An app bucket when `app` is given, else a system group. System groups
     /// and apps in `SYSTEM_APPS` are not ours to end.
     fn bucket(&self, id: ItemId, title: &str, members: &[Member], app: Option<AppMeta>) -> Item {
-        let theirs = app
-            .as_ref()
-            .is_none_or(|app| app.bundle.starts_with(SYSTEM_APPS));
+        let theirs = app.as_ref().is_none_or(|app| {
+            SYSTEM_APPS
+                .iter()
+                .any(|folder| app.bundle.starts_with(folder))
+        });
         let protected = if self.touches_me(members) {
             Some(Protected::CurrentSession)
         } else {
@@ -584,7 +589,7 @@ impl Ctx<'_> {
     }
 }
 
-/// ram.py's `short`: the command line with the home folder as `~`, cut in the middle.
+/// The command line with the home folder as `~`, cut in the middle.
 fn short(args: &[String], home: &str) -> String {
     const HEAD: usize = 60;
     const TAIL: usize = 100;
@@ -647,8 +652,8 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::model::{
-        AgentMeta, AppMeta, Bytes, Host, Inventory, Item, ItemId, ItemKey, Kind, OwnProc, Pid,
-        Proc, ProcKey, Protected, Snapshot, StartTime, Zone,
+        AgentMeta, AgentStatus, AppMeta, Bytes, Host, Inventory, Item, ItemId, ItemKey, Kind,
+        OwnProc, Pid, Proc, ProcKey, Protected, Snapshot, StartTime, Zone,
     };
 
     use super::build;
@@ -896,7 +901,7 @@ mod tests {
         let now = machine();
         let session_meta = AgentMeta {
             session_id: Some("s-new".into()),
-            status: Some("busy".into()),
+            status: Some(AgentStatus::Busy),
             status_since: Some(NOW - 30),
             last_message_at: Some(NOW - 3600),
             title: Some("Fix  the\nbuild".into()),
@@ -1012,6 +1017,12 @@ mod tests {
                 "/Applications/Notes.app/Contents/PlugIns/Widget.appex/Contents/MacOS/Widget",
                 &[],
             ),
+            spec(
+                950,
+                1,
+                "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtect",
+                &[],
+            ),
             spec(940, 1, "/Applications/Box.app/Contents/MacOS/Box", &[]),
             spec(
                 941,
@@ -1045,6 +1056,18 @@ mod tests {
                 meta("/System/Library/CoreServices/Dock.app", Some(900))
             ),
             "a system app is not ours to quit"
+        );
+        assert_eq!(
+            app("app:XProtect"),
+            (
+                "XProtect",
+                Some(Protected::NotOurs),
+                meta(
+                    "/Library/Apple/System/Library/CoreServices/XProtect.app",
+                    Some(950)
+                )
+            ),
+            "Apple ships system apps outside the sealed volume too"
         );
         assert_eq!(
             app("app:Calc"),
@@ -1150,7 +1173,7 @@ mod tests {
         let agents = HashMap::from([(
             Pid(103),
             AgentMeta {
-                status: Some("idle".into()),
+                status: Some(AgentStatus::Idle),
                 status_since: Some(NOW - 50),
                 ..AgentMeta::default()
             },
@@ -1163,7 +1186,7 @@ mod tests {
         let busy = HashMap::from([(
             Pid(103),
             AgentMeta {
-                status: Some("busy".into()),
+                status: Some(AgentStatus::Busy),
                 status_since: Some(NOW - 50),
                 ..AgentMeta::default()
             },

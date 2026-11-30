@@ -15,6 +15,7 @@ const SOCKINFO_TCP: c_int = 2;
 const TSI_S_LISTEN: c_int = 1;
 
 pub fn read() -> HashMap<Pid, Proc> {
+    // SAFETY: getuid(2) cannot fail and touches no memory of ours.
     let uid = unsafe { libc::getuid() };
     let mut own = OwnReader::new();
     kinfo_all()
@@ -43,6 +44,7 @@ pub fn running(key: ProcKey) -> bool {
 /// Our live processes and the executable each runs, without the rest a
 /// snapshot reads.
 pub fn executables() -> Vec<(ProcKey, PathBuf)> {
+    // SAFETY: getuid(2) cannot fail and touches no memory of ours.
     let uid = unsafe { libc::getuid() };
     kinfo_all()
         .iter()
@@ -61,6 +63,8 @@ fn kinfo(pid: c_int) -> Option<KinfoProc> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
     let mut out = MaybeUninit::<KinfoProc>::zeroed();
     let mut size = size_of::<KinfoProc>();
+    // SAFETY: `mib` holds the 4 names passed, `out` has room for the `size`
+    // bytes the call is told of, and no new value is passed.
     let rc = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
@@ -71,7 +75,12 @@ fn kinfo(pid: c_int) -> Option<KinfoProc> {
             0,
         )
     };
-    (rc == 0 && size == size_of::<KinfoProc>()).then(|| unsafe { out.assume_init() })
+    if rc != 0 || size != size_of::<KinfoProc>() {
+        return None;
+    }
+    // SAFETY: the kernel wrote all of `out`, checked just above, and a
+    // `KinfoProc` is integers only, so any bytes are a valid one.
+    Some(unsafe { out.assume_init() })
 }
 
 fn start(k: &KinfoProc) -> StartTime {
@@ -83,6 +92,8 @@ fn kinfo_all() -> Vec<KinfoProc> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
     loop {
         let mut size = 0;
+        // SAFETY: `mib` holds the 3 names passed; a null buffer asks only for
+        // the size, written to `size`.
         let rc = unsafe {
             libc::sysctl(
                 mib.as_mut_ptr(),
@@ -96,6 +107,7 @@ fn kinfo_all() -> Vec<KinfoProc> {
         assert!(rc == 0, "sysctl kern.proc.all size failed");
         let mut procs = Vec::<KinfoProc>::with_capacity(size / size_of::<KinfoProc>() + 32);
         let mut size = procs.capacity() * size_of::<KinfoProc>();
+        // SAFETY: `procs` has room for the `size` bytes the call is told of.
         let rc = unsafe {
             libc::sysctl(
                 mib.as_mut_ptr(),
@@ -107,6 +119,9 @@ fn kinfo_all() -> Vec<KinfoProc> {
             )
         };
         if rc == 0 {
+            // SAFETY: the kernel wrote `size` bytes, no more than the room it
+            // was given, and a `KinfoProc` is integers only, so each whole
+            // one written is valid.
             unsafe { procs.set_len(size / size_of::<KinfoProc>()) };
             return procs;
         }
@@ -147,6 +162,7 @@ const _: () = assert!(offset_of!(KinfoProc, e_tdev) == 572);
 
 fn pid_path(pid: c_int) -> Option<PathBuf> {
     let mut buf = [0 as c_char; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` has room for the `buf.len()` bytes the call is told of.
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if n <= 0 {
         return None;
@@ -175,6 +191,7 @@ struct OwnReader {
 impl OwnReader {
     fn new() -> Self {
         let mut timebase = Timebase { numer: 1, denom: 1 };
+        // SAFETY: `timebase` is a place for the two integers the call writes.
         unsafe { mach_timebase_info(&mut timebase) };
         let argmax: c_int = sysctl_value(c"kern.argmax");
         Self {
@@ -209,16 +226,17 @@ impl OwnReader {
             .entry(dev)
             .or_insert_with(|| {
                 let mut buf = [0 as c_char; 64];
+                // SAFETY: `buf` has room for the `buf.len()` bytes the call
+                // is told of.
                 let name =
                     unsafe { devname_r(dev, libc::S_IFCHR, buf.as_mut_ptr(), buf.len() as c_int) };
                 if name.is_null() {
                     return None;
                 }
-                Some(
-                    unsafe { CStr::from_ptr(name) }
-                        .to_string_lossy()
-                        .into_owned(),
-                )
+                // SAFETY: a non-null result points at the NUL-terminated name
+                // devname_r wrote into `buf`, which outlives this read.
+                let name = unsafe { CStr::from_ptr(name) };
+                Some(name.to_string_lossy().into_owned())
             })
             .clone()
     }
@@ -226,6 +244,8 @@ impl OwnReader {
     fn args(&mut self, pid: c_int) -> Vec<String> {
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
         let mut size = self.procargs.len();
+        // SAFETY: `mib` holds the 3 names passed, `procargs` has room for the
+        // `size` bytes the call is told of, and no new value is passed.
         let rc = unsafe {
             libc::sysctl(
                 mib.as_mut_ptr(),
@@ -245,13 +265,20 @@ impl OwnReader {
 
 fn rusage(pid: c_int) -> Option<libc::rusage_info_v2> {
     let mut out = MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: `out` has room for the `rusage_info_v2` the flavor asks for.
     let rc = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, out.as_mut_ptr().cast()) };
-    (rc == 0).then(|| unsafe { out.assume_init() })
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `out` started zeroed and holds only integers, so the bytes the
+    // kernel left are a valid `rusage_info_v2`.
+    Some(unsafe { out.assume_init() })
 }
 
 fn cwd(pid: c_int) -> Option<PathBuf> {
     let mut out = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
     let size = size_of::<libc::proc_vnodepathinfo>() as c_int;
+    // SAFETY: `out` has room for the `size` bytes the call is told of.
     let n = unsafe {
         libc::proc_pidinfo(
             pid,
@@ -264,12 +291,10 @@ fn cwd(pid: c_int) -> Option<PathBuf> {
     if n != size {
         return None;
     }
-    c_path(
-        unsafe { out.assume_init() }
-            .pvi_cdir
-            .vip_path
-            .as_flattened(),
-    )
+    // SAFETY: the kernel wrote all `size` bytes, checked just above, and a
+    // `proc_vnodepathinfo` is integers and byte arrays only.
+    let info = unsafe { out.assume_init() };
+    c_path(info.pvi_cdir.vip_path.as_flattened())
 }
 
 /// `KERN_PROCARGS2` layout: native-endian `argc`, the exec path, NUL padding,
@@ -294,6 +319,7 @@ fn parse_procargs(buf: &[u8]) -> Vec<String> {
 }
 
 fn listen_ports(pid: c_int) -> Vec<u16> {
+    // SAFETY: a null buffer of 0 bytes asks only for the size needed.
     let needed = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
     if needed <= 0 {
         return Vec::new();
@@ -301,6 +327,7 @@ fn listen_ports(pid: c_int) -> Vec<u16> {
     let mut fds =
         Vec::<libc::proc_fdinfo>::with_capacity(needed as usize / size_of::<libc::proc_fdinfo>());
     let bytes = (fds.capacity() * size_of::<libc::proc_fdinfo>()) as c_int;
+    // SAFETY: `fds` has room for the `bytes` the call is told of.
     let n = unsafe {
         libc::proc_pidinfo(
             pid,
@@ -310,6 +337,8 @@ fn listen_ports(pid: c_int) -> Vec<u16> {
             bytes,
         )
     };
+    // SAFETY: the kernel wrote `n` bytes, no more than the room it was given,
+    // and a `proc_fdinfo` is two integers, so each whole one written is valid.
     unsafe { fds.set_len(n.max(0) as usize / size_of::<libc::proc_fdinfo>()) };
     let mut ports: Vec<u16> = fds
         .iter()
@@ -324,16 +353,21 @@ fn listen_ports(pid: c_int) -> Vec<u16> {
 fn tcp_listen_port(pid: c_int, fd: c_int) -> Option<u16> {
     let mut out = MaybeUninit::<SocketFdInfo>::zeroed();
     let size = size_of::<SocketFdInfo>() as c_int;
+    // SAFETY: `out` has room for the `size` bytes the call is told of.
     let n = unsafe {
         libc::proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, out.as_mut_ptr().cast(), size)
     };
     if n != size {
         return None;
     }
+    // SAFETY: the kernel wrote all `size` bytes, checked just above, and a
+    // `SocketFdInfo` is integers only.
     let info = unsafe { out.assume_init() };
     if info.soi_kind != SOCKINFO_TCP {
         return None;
     }
+    // SAFETY: the socket is TCP, checked just above, so the kernel filled the
+    // union's `tcp` member, which is integers only.
     let tcp = unsafe { info.soi_proto.tcp };
     (tcp.tcpsi_state == TSI_S_LISTEN).then(|| u16::from_be(tcp.insi_lport as u16))
 }

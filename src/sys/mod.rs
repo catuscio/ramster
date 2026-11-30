@@ -1,3 +1,7 @@
+//! The calls into the kernel and the system frameworks: the one module
+//! where the compiler lets `unsafe` code in.
+#![allow(unsafe_code)]
+
 mod apps;
 mod gpu;
 mod host;
@@ -9,7 +13,7 @@ pub use apps::{open_app, quit_app};
 pub use kill::{Signal, signal};
 pub use procs::{executables, running};
 
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_int};
 use std::mem::{MaybeUninit, size_of};
 use std::path::PathBuf;
 use std::ptr;
@@ -44,17 +48,22 @@ struct HostPort(mach_port_t);
 
 impl HostPort {
     fn new() -> Self {
+        // SAFETY: `mach_host_self` takes nothing and returns a send right to
+        // this host's port, which `drop` releases.
         Self(unsafe { mach_host_self() })
     }
 }
 
 impl Drop for HostPort {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is the send right `new` got, released once, here.
         unsafe { mach_port_deallocate(task_self(), self.0) };
     }
 }
 
 fn task_self() -> mach_port_t {
+    // SAFETY: libSystem sets `mach_task_self_` before `main` and never
+    // writes it again, so this is a plain read of a port name.
     unsafe { mach_task_self_ }
 }
 
@@ -72,10 +81,30 @@ fn c_path(chars: &[c_char]) -> Option<PathBuf> {
     (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
-/// `T` must be the plain C type the named sysctl returns.
-fn sysctl_value<T>(name: &CStr) -> T {
+/// A value a sysctl fills byte for byte.
+///
+/// # Safety
+///
+/// Every pattern of `size_of::<Self>()` bytes must be a valid value: an
+/// integer, or a `repr(C)` struct of integers as the kernel's headers
+/// declare it.
+unsafe trait SysctlValue {}
+
+// SAFETY: an integer has no invalid bit pattern.
+unsafe impl SysctlValue for u64 {}
+// SAFETY: an integer has no invalid bit pattern.
+unsafe impl SysctlValue for c_int {}
+// SAFETY: `struct xsw_usage` in `<sys/sysctl.h>` is integers only.
+unsafe impl SysctlValue for libc::xsw_usage {}
+// SAFETY: `struct timeval` in `<sys/_types/_timeval.h>` is two integers.
+unsafe impl SysctlValue for libc::timeval {}
+
+/// The named sysctl's value, which must be a `T`; a wrong size panics.
+fn sysctl_value<T: SysctlValue>(name: &CStr) -> T {
     let mut out = MaybeUninit::<T>::zeroed();
     let mut size = size_of::<T>();
+    // SAFETY: `name` is NUL-terminated, `out` has room for the `size` bytes
+    // the call is told of, and no new value is passed.
     let rc = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),
@@ -86,5 +115,7 @@ fn sysctl_value<T>(name: &CStr) -> T {
         )
     };
     assert!(rc == 0 && size == size_of::<T>(), "sysctl {name:?} failed");
+    // SAFETY: `out` started zeroed and the kernel wrote all of its bytes,
+    // checked just above; `T: SysctlValue` makes any such bytes a `T`.
     unsafe { out.assume_init() }
 }

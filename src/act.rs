@@ -55,6 +55,10 @@ pub enum Refusal {
     /// not built yet, or an app item with no main process to ask, where only
     /// helpers or extensions of a closed app run.
     Unsupported,
+    /// The request to quit could not be sent: the app's main process ended
+    /// first, or the system does not know it as an app it launched. Found
+    /// only when a run asks, so nothing waits on its processes.
+    NotSent,
 }
 
 impl From<Protected> for Refusal {
@@ -66,25 +70,57 @@ impl From<Protected> for Refusal {
     }
 }
 
+/// What a person reads: what happened, and what to do where there is
+/// something to do. `--json` prints the snake_case name instead.
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
+        f.write_str(match self {
+            Refusal::Gone => "nothing by this id is running",
+            Refusal::Stale => {
+                "the pid now belongs to another process; take a fresh id from `ramster list`"
+            }
+            Refusal::NotAnItem => "not an item; ids come from `ramster list`",
+            Refusal::NotAllowed => "this kind of item does not take that action",
+            Refusal::CurrentSession => "it holds the session this ramster runs in",
+            Refusal::NotOurs => "it belongs to the system or another user",
+            Refusal::Unsupported => "not built yet, or there is no app process to ask",
+            Refusal::NotSent => "the request to quit could not be sent; quit the app itself",
+        })
     }
 }
 
-/// What `plan` decided for one request. `targets` are the processes the run
-/// ends, in the order it acts on them; `keep` runs with none.
+/// What `plan` decided for one request. Only `plan` makes one, so `execute`
+/// acts only on what `plan` approved.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Decision {
-    Run { how: How, targets: Vec<ProcKey> },
-    Refused { reason: Refusal },
+pub struct Decision(Verdict);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// `keep`: nothing ends.
+    Keep,
+    /// `targets` are the processes the run ends, in the order it acts on them.
+    Run {
+        how: How,
+        targets: Vec<ProcKey>,
+    },
+    Refused(Refusal),
+}
+
+impl Decision {
+    /// The processes the run ends, in the order it acts on them, none for
+    /// `keep`; or why `plan` refused the request.
+    pub fn targets(&self) -> Result<&[ProcKey], Refusal> {
+        match &self.0 {
+            Verdict::Keep => Ok(&[]),
+            Verdict::Run { targets, .. } => Ok(targets),
+            Verdict::Refused(reason) => Err(*reason),
+        }
+    }
 }
 
 /// How a run ends its targets.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum How {
-    /// `keep`: nothing ends.
-    Nothing,
+enum How {
     /// SIGTERM every target, root first; SIGKILL what is left on `--force`.
     Signal,
     /// Ask `main` to quit as the Dock's Quit does, so the app can save its
@@ -136,16 +172,13 @@ impl Outcome {
     }
 }
 
-impl Decision {
-    /// The outcome of a refusal or a `keep`; `ran` gives it for a decision
-    /// that ends its targets.
+impl Verdict {
+    /// The outcome of a `keep` or a refusal; `ran` gives it for a run.
     fn outcome(&self, ran: impl FnOnce(&How, &[ProcKey]) -> Outcome) -> Outcome {
         match self {
-            Decision::Refused { reason } => Outcome::Refused { reason: *reason },
-            Decision::Run {
-                how: How::Nothing, ..
-            } => Outcome::Kept,
-            Decision::Run { how, targets } => ran(how, targets),
+            Verdict::Keep => Outcome::Kept,
+            Verdict::Run { how, targets } => ran(how, targets),
+            Verdict::Refused(reason) => Outcome::Refused { reason: *reason },
         }
     }
 }
@@ -158,15 +191,11 @@ pub fn plan(inventory: &Inventory, snapshot: &Snapshot, requests: &[Request]) ->
         inventory,
         snapshot,
         mine: tree.ancestors(snapshot.me).into_iter().collect(),
-        my_uid: snapshot.procs.get(&snapshot.me).map(|p| p.uid),
         tree,
     };
     requests
         .iter()
-        .map(|req| match guard.decide(req) {
-            Ok((how, targets)) => Decision::Run { how, targets },
-            Err(reason) => Decision::Refused { reason },
-        })
+        .map(|req| Decision(guard.decide(req).unwrap_or_else(Verdict::Refused)))
         .collect()
 }
 
@@ -176,17 +205,17 @@ struct Guard<'a> {
     tree: Tree<'a>,
     /// This process and its ancestors.
     mine: HashSet<Pid>,
-    my_uid: Option<u32>,
 }
 
-/// What carrying out an action does to an item's processes.
+/// What carrying out an action does to an item's processes, before `plan`
+/// knows which processes: the cases of `Verdict` and `How` it becomes.
 #[derive(Clone, Copy)]
 enum Method {
-    Nothing,
+    Keep,
     /// Signal the item's tree, root first.
-    EndTree,
+    Signal,
     /// Ask the app to quit; with `reopen`, open it again once it has.
-    QuitApp {
+    Quit {
         reopen: bool,
     },
 }
@@ -196,56 +225,56 @@ enum Method {
 /// `unsupported`, and the TUI offers only the ones `runs_on` accepts.
 const fn method(action: Action) -> Option<Method> {
     match action {
-        Action::Keep => Some(Method::Nothing),
-        Action::Kill | Action::Close => Some(Method::EndTree),
-        Action::Quit => Some(Method::QuitApp { reopen: false }),
-        Action::Restart => Some(Method::QuitApp { reopen: true }),
+        Action::Keep => Some(Method::Keep),
+        Action::Kill | Action::Close => Some(Method::Signal),
+        Action::Quit => Some(Method::Quit { reopen: false }),
+        Action::Restart => Some(Method::Quit { reopen: true }),
         Action::Hibernate => None,
     }
-}
-
-pub const fn built(action: Action) -> bool {
-    method(action).is_some()
 }
 
 /// Whether `plan` runs `action` on `item` once its kind allows it and
 /// nothing protects it: the action is built, and an app has a main process
 /// to ask.
 pub fn runs_on(item: &Item, action: Action) -> bool {
-    let has_main = || item.app.as_ref().is_some_and(|app| app.main.is_some());
-    built(action) && (!matches!(method(action), Some(Method::QuitApp { .. })) || has_main())
+    match method(action) {
+        None => false,
+        Some(Method::Keep | Method::Signal) => true,
+        Some(Method::Quit { .. }) => item.app.as_ref().is_some_and(|app| app.main.is_some()),
+    }
 }
 
 impl Guard<'_> {
     /// Earlier arms win: `keep` holds even for a protected item, and a
     /// protected item is refused as such before anything else.
-    fn decide(&self, req: &Request) -> Result<(How, Vec<ProcKey>), Refusal> {
+    fn decide(&self, req: &Request) -> Result<Verdict, Refusal> {
         let item = self.resolve(&req.id)?;
         if !item.kind.actions().contains(&req.action) {
             return Err(Refusal::NotAllowed);
         }
         match (method(req.action), item.protected, &item.id, &item.app) {
-            (Some(Method::Nothing), ..) => Ok((How::Nothing, Vec::new())),
+            (Some(Method::Keep), ..) => Ok(Verdict::Keep),
             (_, Some(p), ..) => Err(p.into()),
-            (Some(Method::EndTree), None, ItemId::Tree(root), _) => {
-                Ok((How::Signal, self.subtree(root.pid)?))
-            }
+            (Some(Method::Signal), None, ItemId::Tree(root), _) => Ok(Verdict::Run {
+                how: How::Signal,
+                targets: self.subtree(root.pid)?,
+            }),
             (
-                Some(Method::QuitApp { reopen }),
+                Some(Method::Quit { reopen }),
                 None,
                 _,
                 Some(AppMeta {
                     bundle,
                     main: Some(main),
                 }),
-            ) => {
-                let how = How::Quit {
+            ) => Ok(Verdict::Run {
+                how: How::Quit {
                     main: *main,
                     reopen: reopen.then(|| bundle.clone()),
-                };
-                Ok((how, self.app_processes(item, *main)?))
-            }
-            (Some(Method::EndTree | Method::QuitApp { .. }) | None, None, ..) => {
+                },
+                targets: self.app_processes(item, *main)?,
+            }),
+            (Some(Method::Signal | Method::Quit { .. }) | None, None, ..) => {
                 Err(Refusal::Unsupported)
             }
         }
@@ -267,8 +296,8 @@ impl Guard<'_> {
         };
         match &proc.own {
             Some(own) if own.start != key.start => Err(Refusal::Stale),
-            Some(_) if Some(proc.uid) == self.my_uid => Err(Refusal::NotAnItem),
-            _ => Err(Refusal::Gone),
+            Some(_) => Err(Refusal::NotAnItem),
+            None => Err(Refusal::Gone),
         }
     }
 
@@ -294,8 +323,9 @@ impl Guard<'_> {
         Ok(under)
     }
 
-    /// `root` and every live descendant of this uid, root first then
-    /// breadth-first, unless the tree holds this process or an ancestor.
+    /// `root` and every descendant with `own` (ours and not a zombie), root
+    /// first then breadth-first, unless the tree holds this process or an
+    /// ancestor.
     fn subtree(&self, root: Pid) -> Result<Vec<ProcKey>, Refusal> {
         let pids = self.tree.subtree(root);
         if pids.iter().any(|pid| self.mine.contains(pid)) {
@@ -304,11 +334,7 @@ impl Guard<'_> {
         Ok(pids
             .into_iter()
             .filter_map(|pid| {
-                let proc = self.snapshot.procs.get(&pid)?;
-                let own = proc
-                    .own
-                    .as_ref()
-                    .filter(|_| Some(proc.uid) == self.my_uid)?;
+                let own = self.snapshot.procs.get(&pid)?.own.as_ref()?;
                 Some(ProcKey {
                     pid,
                     start: own.start,
@@ -319,54 +345,42 @@ impl Guard<'_> {
 }
 
 /// Ends every decision's targets together, within one `wait`. A tree gets
-/// ram.py's `cmd_kill`: SIGTERM, then SIGKILL what is left if `force`. An app
-/// is asked to quit and never signalled. A restart whose app ended opens it
-/// again and waits up to `wait` more for it. One outcome per decision.
+/// SIGTERM, then SIGKILL on what is left if `force`. An app is asked to quit
+/// and never signalled; one whose request does not go out is refused as
+/// `not_sent` at once and waits on nothing. A restart whose app ended opens
+/// it again and waits up to `wait` more for it. One outcome per decision.
 pub fn execute(decisions: &[Decision], wait: Duration, force: bool) -> Vec<Outcome> {
-    let runs: Vec<(&How, &[ProcKey])> = decisions
-        .iter()
-        .filter_map(|d| match d {
-            Decision::Run { how, targets } => Some((how, targets.as_slice())),
-            Decision::Refused { .. } => None,
-        })
-        .collect();
-    let mut seen = HashSet::new();
-    let mut targets: Vec<ProcKey> = runs.iter().flat_map(|&(_, t)| t).copied().collect();
-    targets.retain(|&key| seen.insert(key));
-    let signallable: HashSet<ProcKey> = runs
-        .iter()
-        .filter(|(how, _)| **how == How::Signal)
-        .flat_map(|&(_, t)| t)
-        .copied()
-        .collect();
-    let by_signal = |keys: &[ProcKey]| -> Vec<ProcKey> {
-        keys.iter()
-            .copied()
-            .filter(|k| signallable.contains(k))
-            .collect()
-    };
-
+    let trees = run_targets(decisions.iter().map(|d| &d.0).filter(|v| {
+        matches!(
+            v,
+            Verdict::Run {
+                how: How::Signal,
+                ..
+            }
+        )
+    }));
+    let signallable: HashSet<ProcKey> = trees.iter().copied().collect();
     let mut signalled = HashSet::new();
-    send(&by_signal(&targets), Signal::Term, &mut signalled);
-    for (how, _) in &runs {
-        if let How::Quit { main, .. } = how {
-            sys::quit_app(*main);
-        }
-    }
-    let mut left = settle(&targets, wait);
-    let stubborn = by_signal(&left);
+    send(&trees, Signal::Term, &mut signalled);
+    let verdicts: Vec<Verdict> = decisions.iter().map(|d| ask(&d.0)).collect();
+    let mut left = settle(&run_targets(verdicts.iter()), wait);
+    let stubborn: Vec<ProcKey> = left
+        .iter()
+        .copied()
+        .filter(|k| signallable.contains(k))
+        .collect();
     if force && !stubborn.is_empty() {
         send(&stubborn, Signal::Kill, &mut signalled);
         left = settle(&left, FORCE_WAIT);
     }
     let left: HashSet<ProcKey> = left.into_iter().collect();
-    let back = reopen(decisions, &left, wait);
+    let back = reopen(&verdicts, &left, wait);
 
-    decisions
+    verdicts
         .iter()
         .zip(back)
-        .map(|(d, back)| {
-            d.outcome(|how, targets| {
+        .map(|(verdict, back)| {
+            verdict.outcome(|how, targets| {
                 let alive = pids(targets, &left);
                 match how {
                     _ if !alive.is_empty() => Outcome::Survived { pids: alive },
@@ -376,7 +390,7 @@ pub fn execute(decisions: &[Decision], wait: Duration, force: bool) -> Vec<Outco
                     How::Quit {
                         reopen: Some(_), ..
                     } if !back => Outcome::Survived { pids: Vec::new() },
-                    How::Quit { .. } | How::Nothing => Outcome::Done {
+                    How::Quit { .. } => Outcome::Done {
                         pids: targets.iter().map(|k| k.pid).collect(),
                     },
                 }
@@ -391,22 +405,48 @@ pub fn preview(decisions: &[Decision]) -> Vec<Outcome> {
     decisions
         .iter()
         .map(|d| {
-            d.outcome(|_, targets| Outcome::WouldRun {
+            d.0.outcome(|_, targets| Outcome::WouldRun {
                 pids: targets.iter().map(|k| k.pid).collect(),
             })
         })
         .collect()
 }
 
+/// Asks the app of a quit or a restart to quit. The verdict comes back as
+/// it was once the request went out, and refused as `not_sent` when it did
+/// not; any other verdict comes back as it was.
+fn ask(verdict: &Verdict) -> Verdict {
+    match verdict {
+        Verdict::Run {
+            how: How::Quit { main, .. },
+            ..
+        } if !sys::quit_app(*main) => Verdict::Refused(Refusal::NotSent),
+        verdict => verdict.clone(),
+    }
+}
+
+/// The targets of the verdicts that run, each once, in the order they come.
+fn run_targets<'a>(verdicts: impl Iterator<Item = &'a Verdict>) -> Vec<ProcKey> {
+    let mut seen = HashSet::new();
+    verdicts
+        .flat_map(|v| match v {
+            Verdict::Run { targets, .. } => targets.as_slice(),
+            Verdict::Keep | Verdict::Refused(_) => &[],
+        })
+        .copied()
+        .filter(|&key| seen.insert(key))
+        .collect()
+}
+
 /// Opens again, in the background, the bundle of each restart whose
 /// targets all ended, then waits up to `wait` for a process of ours that was
 /// not running before to start from each bundle's `Contents/MacOS/`. One flag
-/// per decision: whether its app came back.
-fn reopen(decisions: &[Decision], left: &HashSet<ProcKey>, wait: Duration) -> Vec<bool> {
-    let bundles: Vec<Option<&Path>> = decisions
+/// per verdict: whether its app came back.
+fn reopen(verdicts: &[Verdict], left: &HashSet<ProcKey>, wait: Duration) -> Vec<bool> {
+    let bundles: Vec<Option<&Path>> = verdicts
         .iter()
-        .map(|d| match d {
-            Decision::Run {
+        .map(|v| match v {
+            Verdict::Run {
                 how:
                     How::Quit {
                         reopen: Some(bundle),
@@ -417,7 +457,7 @@ fn reopen(decisions: &[Decision], left: &HashSet<ProcKey>, wait: Duration) -> Ve
             _ => None,
         })
         .collect();
-    let mut back = vec![false; decisions.len()];
+    let mut back = vec![false; verdicts.len()];
     if bundles.iter().all(Option::is_none) {
         return back;
     }
@@ -482,14 +522,15 @@ fn poll(limit: Duration, mut done: impl FnMut() -> bool) {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::time::Duration;
 
-    use crate::inventory;
     use crate::model::{
         Action, AppMeta, Bytes, Host, Inventory, Item, ItemId, Kind, OwnProc, Pid, Proc, ProcKey,
         Protected, Snapshot, StartTime,
     };
+    use crate::{cli, inventory};
 
-    use super::{Decision, How, Outcome, Refusal, Request, built, plan, preview};
+    use super::{Decision, How, Outcome, Refusal, Request, Verdict, execute, plan, preview};
 
     const T0: u64 = 1_900_000_000;
     const UID: u32 = 501;
@@ -555,7 +596,7 @@ mod tests {
             ours(200, 1),
             ours(201, 200),
             ours(203, 200),
-            proc(204, 200, 0, true),
+            proc(204, 200, 0, false),
             proc(205, 200, UID, false),
             ours(202, 201),
             ours(206, 204),
@@ -673,14 +714,18 @@ mod tests {
     }
 
     fn refused(reason: Refusal) -> Decision {
-        Decision::Refused { reason }
+        Decision(Verdict::Refused(reason))
+    }
+
+    fn kept() -> Decision {
+        Decision(Verdict::Keep)
     }
 
     fn run(how: How, pids: &[i32]) -> Decision {
-        Decision::Run {
+        Decision(Verdict::Run {
             how,
             targets: pids.iter().map(|&pid| key(pid)).collect(),
-        }
+        })
     }
 
     fn quit(main: i32, reopen: Option<&str>) -> How {
@@ -734,11 +779,37 @@ mod tests {
                 run(quit(800, Some("/Applications/Chat.app")), &[800, 801]),
                 refused(Refusal::NotOurs),
                 refused(Refusal::NotOurs),
-                run(How::Nothing, &[]),
+                kept(),
                 refused(Refusal::NotAllowed),
                 refused(Refusal::Unsupported),
             ],
             "the widget 802 outlives Chat, so quitting does not wait on it"
+        );
+    }
+
+    /// Chat's main process 800 started in 2030 by this fixture's clock, so
+    /// it names no running process and the request to quit never goes out:
+    /// no app is asked, opened or signalled. That such a run also skips the
+    /// wait shows only on a live app, whose processes are still running.
+    #[test]
+    fn a_quit_request_that_cannot_be_sent_is_refused_and_ends_nothing() {
+        let decisions = decide_built(&["app:Chat=quit", "app:Chat=restart", "app:Dock=keep"]);
+        assert_eq!(
+            decisions[..2],
+            [
+                run(quit(800, None), &[800, 801]),
+                run(quit(800, Some("/Applications/Chat.app")), &[800, 801]),
+            ]
+        );
+        let outcomes = execute(&decisions, Duration::from_secs(5), false);
+        let not_sent = Outcome::Refused {
+            reason: Refusal::NotSent,
+        };
+        assert_eq!(outcomes, [not_sent.clone(), not_sent, Outcome::Kept]);
+        assert_eq!(
+            cli::ended(&snapshot(), &decisions, &outcomes),
+            (0, Bytes(0)),
+            "a request that did not go out ended nothing"
         );
     }
 
@@ -862,9 +933,9 @@ mod tests {
             decisions,
             [
                 refused(Refusal::CurrentSession),
-                run(How::Nothing, &[]),
+                kept(),
                 refused(Refusal::NotOurs),
-                run(How::Nothing, &[]),
+                kept(),
             ]
         );
     }
@@ -881,49 +952,11 @@ mod tests {
         assert_eq!(decisions, [refused(Refusal::Unsupported)]);
     }
 
-    const KINDS: [Kind; 6] = [
-        Kind::AgentSession,
-        Kind::DevServer,
-        Kind::Daemon,
-        Kind::Other,
-        Kind::App,
-        Kind::System,
-    ];
-    const ACTIONS: [Action; 6] = [
-        Action::Keep,
-        Action::Kill,
-        Action::Hibernate,
-        Action::Close,
-        Action::Restart,
-        Action::Quit,
-    ];
-
-    /// Fails to compile when a variant is added, so the lists above stay whole.
-    fn every_variant_listed(kind: Kind, action: Action) {
-        match kind {
-            Kind::AgentSession
-            | Kind::DevServer
-            | Kind::Daemon
-            | Kind::Other
-            | Kind::App
-            | Kind::System => {}
-        }
-        match action {
-            Action::Keep
-            | Action::Kill
-            | Action::Hibernate
-            | Action::Close
-            | Action::Restart
-            | Action::Quit => {}
-        }
-    }
-
     #[test]
     fn every_kind_and_action_follows_the_action_table() {
-        for kind in KINDS {
+        for kind in Kind::ALL {
             let inv = inventory(vec![item(&tree(200), kind, None)]);
-            for action in ACTIONS {
-                every_variant_listed(kind, action);
+            for action in Action::ALL {
                 let decision = decide(&inv, &[&format!("{}={action}", tree(200))]).remove(0);
                 assert_eq!(
                     decision != refused(Refusal::NotAllowed),
@@ -932,8 +965,8 @@ mod tests {
                 );
                 assert_eq!(
                     decision == refused(Refusal::Unsupported),
-                    kind.actions().contains(&action) && !built(action),
-                    "{kind:?} {action:?}: {decision:?}"
+                    kind.actions().contains(&action) && action == Action::Hibernate,
+                    "{kind:?} {action:?}: {decision:?}, while hibernate is not built"
                 );
             }
         }

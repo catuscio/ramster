@@ -29,6 +29,7 @@ pub fn read(host: mach_port_t) -> Host {
 
 fn page_size(host: mach_port_t) -> u64 {
     let mut size: vm_size_t = 0;
+    // SAFETY: `host` is a host port and `size` a place for the page size.
     let kr = unsafe { host_page_size(host, &mut size) };
     assert!(kr == libc::KERN_SUCCESS, "host_page_size failed: {kr}");
     size as u64
@@ -37,6 +38,8 @@ fn page_size(host: mach_port_t) -> u64 {
 fn vm_stats(host: mach_port_t) -> libc::vm_statistics64 {
     let mut out = MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: `out` has room for `vm_statistics64`, the `count` integers the
+    // call is told of for `HOST_VM_INFO64`.
     let kr = unsafe {
         libc::host_statistics64(
             host,
@@ -46,5 +49,7 @@ fn vm_stats(host: mach_port_t) -> libc::vm_statistics64 {
         )
     };
     assert!(kr == libc::KERN_SUCCESS, "host_statistics64 failed: {kr}");
+    // SAFETY: `out` started zeroed and holds only integers, so any bytes the
+    // kernel left are a valid `vm_statistics64`.
     unsafe { out.assume_init() }
 }

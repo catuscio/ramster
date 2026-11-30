@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::act::Outcome;
-use crate::model::{Action, Bytes, Inventory, Item, ItemId, Kind, Pid};
+use crate::model::{Action, AgentStatus, Bytes, Inventory, Item, ItemId, Kind, Pid};
 
 /// `RAM 23.0/24GB  wired 16.6  leak 12.1GB (+235MB/day)`, the leak part only
 /// when there is one.
@@ -41,11 +41,11 @@ pub fn section(kind: Kind) -> &'static str {
 /// `idle 5h`, or `? 6d` when the status is unknown. The time is left out
 /// when it is unknown too.
 pub fn session(item: &Item) -> String {
-    let agent = item.agent.as_ref();
-    let status = agent.and_then(|a| a.status.as_deref()).unwrap_or("?");
+    let status = item.agent.as_ref().and_then(|a| a.status.as_ref());
+    let text = status.map_or_else(|| "?".to_owned(), ToString::to_string);
     match item.idle_secs {
-        Some(secs) if status != "busy" => format!("{status} {}", dur(secs)),
-        _ => status.to_owned(),
+        Some(secs) if status != Some(&AgentStatus::Busy) => format!("{text} {}", dur(secs)),
+        _ => text,
     }
 }
 
@@ -64,7 +64,7 @@ pub fn outcome(id: &ItemId, action: Action, outcome: &Outcome, forced: bool) -> 
         ),
         Outcome::Done { pids: ended } => format!("{head}: done, signalled {}", pids(ended)),
         Outcome::Survived { pids: alive } if app && alive.is_empty() => {
-            format!("{head}: survived, it ended but did not open again")
+            format!("{head}: quit, but did not reopen")
         }
         Outcome::Survived { pids: alive } if app => format!(
             "{head}: survived, still running {}{}{}",
@@ -104,6 +104,14 @@ fn pids(pids: &[Pid]) -> String {
     pids.join(",")
 }
 
+/// A count of processes: `1 process`, `2 processes`.
+pub fn processes(count: usize) -> String {
+    match count {
+        1 => "1 process".to_owned(),
+        n => format!("{n} processes"),
+    }
+}
+
 pub fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
@@ -116,12 +124,81 @@ pub fn size(bytes: Bytes) -> String {
     }
 }
 
-/// ram.py's `dur`.
+/// A duration in its largest whole unit: `<1m`, `5m`, `3h`, `2d`.
 pub fn dur(secs: u64) -> String {
     match secs {
         0..60 => "<1m".to_owned(),
         60..3600 => format!("{}m", secs / 60),
         3600..86_400 => format!("{}h", secs / 3600),
         _ => format!("{}d", secs / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::act::{Outcome, Refusal};
+    use crate::model::{Action, ItemId, Pid};
+
+    use super::outcome;
+
+    #[test]
+    fn a_refusal_reads_as_a_sentence_while_json_keeps_its_name() {
+        let id: ItemId = "tree:12@345".parse().unwrap();
+        for (reason, name, sentence) in [
+            (
+                Refusal::Stale,
+                "stale",
+                "the pid now belongs to another process; take a fresh id from `ramster list`",
+            ),
+            (
+                Refusal::NotAnItem,
+                "not_an_item",
+                "not an item; ids come from `ramster list`",
+            ),
+            (
+                Refusal::Unsupported,
+                "unsupported",
+                "not built yet, or there is no app process to ask",
+            ),
+            (
+                Refusal::NotSent,
+                "not_sent",
+                "the request to quit could not be sent; quit the app itself",
+            ),
+        ] {
+            let refused = Outcome::Refused { reason };
+            assert_eq!(
+                outcome(&id, Action::Kill, &refused, false),
+                format!("tree:12@345 kill: refused, {sentence}")
+            );
+            assert_eq!(
+                serde_json::to_value(&refused).unwrap(),
+                json!({"outcome": "refused", "reason": name})
+            );
+        }
+    }
+
+    #[test]
+    fn a_restart_reads_as_quit_once_its_app_ended_even_if_it_did_not_reopen() {
+        let chat: ItemId = "app:Chat".parse().unwrap();
+        let line = |outcome_of: Outcome| outcome(&chat, Action::Restart, &outcome_of, false);
+        assert_eq!(
+            line(Outcome::Survived { pids: Vec::new() }),
+            "app:Chat restart: quit, but did not reopen"
+        );
+        assert_eq!(
+            line(Outcome::Survived {
+                pids: vec![Pid(800)]
+            }),
+            "app:Chat restart: survived, still running 800, not opened again"
+        );
+        assert_eq!(
+            line(Outcome::Done {
+                pids: vec![Pid(800), Pid(801)]
+            }),
+            "app:Chat restart: done, ended 800,801 and opened it again"
+        );
     }
 }

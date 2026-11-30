@@ -6,7 +6,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::model::{Action, Bytes, Item, Snapshot};
+use crate::model::{Action, AgentStatus, Bytes, Item, Snapshot};
 use crate::show::{self, dur, size};
 use crate::tab::Tab;
 use crate::title::{Parts, Role, title_parts};
@@ -209,9 +209,9 @@ pub fn cell(placed: &Placed, row: &Row, theme: Theme) -> Line<'static> {
         Cell::Action => vec![slot(row.action, theme)],
         Cell::Title => title_cell(row, theme, width),
         Cell::State => {
-            let status = item.agent.as_ref().and_then(|a| a.status.as_deref());
+            let status = item.agent.as_ref().and_then(|a| a.status.as_ref());
             let style = match (status, item.idle_secs) {
-                (Some("busy"), _) => theme.busy(),
+                (Some(AgentStatus::Busy), _) => theme.busy(),
                 (None, _) => theme.dim(),
                 (_, Some(idle)) => theme.warmth(idle),
                 (_, None) => theme.plain(),
@@ -312,7 +312,7 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// `spans` cut to `max` columns as one text, keeping each piece's style.
-pub fn clip_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+fn clip_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     let whole: usize = spans.iter().map(Span::width).sum();
     if whole <= max {
         return spans;

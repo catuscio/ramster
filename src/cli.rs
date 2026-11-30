@@ -83,16 +83,17 @@ pub fn record_run(history: &Path, after: &Snapshot) {
 }
 
 /// How many targets of a run are no longer running, and their footprint
-/// before the run.
+/// before the run. A quit whose request was not sent ended nothing.
 pub fn ended(before: &Snapshot, decisions: &[Decision], outcomes: &[Outcome]) -> (usize, Bytes) {
     let mut gone: HashSet<ProcKey> = HashSet::new();
     for (decision, outcome) in decisions.iter().zip(outcomes) {
-        let Decision::Run { targets, .. } = decision else {
+        let Ok(targets) = decision.targets() else {
             continue;
         };
         let alive: &[Pid] = match outcome {
             Outcome::Survived { pids } => pids,
-            _ => &[],
+            Outcome::Done { .. } => &[],
+            Outcome::WouldRun { .. } | Outcome::Kept | Outcome::Refused { .. } => continue,
         };
         gone.extend(targets.iter().filter(|t| !alive.contains(&t.pid)));
     }
@@ -243,9 +244,10 @@ pub fn apply(args: &[&str], history: &Path) -> ExitCode {
         print_json(&reports)
     } else {
         emit(|out| {
-            reports
-                .iter()
-                .try_for_each(|r| writeln!(out, "{}", r.line(args.force)))
+            reports.iter().try_for_each(|r| {
+                let line = show::outcome(r.id, r.action, &r.outcome, args.force);
+                writeln!(out, "{line}")
+            })
         })
     };
     if printed != ExitCode::SUCCESS {
@@ -311,12 +313,6 @@ struct Report<'a> {
     outcome: Outcome,
 }
 
-impl Report<'_> {
-    fn line(&self, forced: bool) -> String {
-        show::outcome(self.id, self.action, &self.outcome, forced)
-    }
-}
-
 pub fn print_json(value: &impl serde::Serialize) -> ExitCode {
     emit(|out| {
         serde_json::to_writer(&mut *out, value)?;
@@ -372,7 +368,7 @@ fn render(inv: &Inventory) -> String {
 /// One line per item: footprint, the action the rules preselect when it is
 /// not keep, id, what matters for its kind, title (app and system ids
 /// already carry it), and a marker on what runs this command.
-pub fn row(item: &Item) -> String {
+fn row(item: &Item) -> String {
     let title = fit(&item.title, TITLE_CHARS);
     let detail = match item.kind {
         Kind::AgentSession => format!("{:<8}  {title}", show::session(item)),
@@ -388,7 +384,7 @@ pub fn row(item: &Item) -> String {
                 ports.join(","),
             )
         }
-        Kind::App | Kind::System => format!("{:>3} procs", item.members.len()),
+        Kind::App | Kind::System => format!("{:>13}", show::processes(item.members.len())),
     };
     let preselected = match item.preselected {
         Action::Keep => String::new(),

@@ -17,7 +17,21 @@ pub enum Window {
     Boot,
 }
 
+/// `turn` indexes `ALL` by `window as usize`: reordering `ALL` or the
+/// variants apart fails the build.
+const _: () = {
+    let mut at = 0;
+    while at < Window::ALL.len() {
+        assert!(
+            Window::ALL[at] as usize == at,
+            "Window::ALL is not in declaration order"
+        );
+        at += 1;
+    }
+};
+
 impl Window {
+    /// In declaration order: a window's place here is `window as usize`.
     pub const ALL: [Window; 3] = [Window::Day, Window::Week, Window::Boot];
 
     pub const fn label(self) -> &'static str {

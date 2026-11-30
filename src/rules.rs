@@ -140,7 +140,6 @@ const fn past_threshold(kind: Kind) -> &'static [Action] {
 
 #[cfg(test)]
 mod tests {
-    use crate::act;
     use crate::model::{Action, AppMeta, Bytes, Item, ItemId, ItemKey, Kind, Pid, ProcKey};
     use crate::model::{Protected, StartTime};
 
@@ -235,15 +234,6 @@ mod tests {
         }
     }
 
-    /// Hibernate where `act` can hibernate the item, else keep: never close.
-    fn hibernate_or_keep(item: &Item) -> Action {
-        if act::runs_on(item, Action::Hibernate) {
-            Action::Hibernate
-        } else {
-            Action::Keep
-        }
-    }
-
     #[test]
     fn a_daemon_below_the_cpu_threshold_is_killed() {
         let rules = Rules::default();
@@ -274,32 +264,24 @@ mod tests {
         assert_eq!(picked(server(0, None), &zero), Action::Kill);
     }
 
+    /// An idle session's threshold asks only for hibernate, which is not
+    /// built yet: today every session keeps, and none is ever closed.
     #[test]
-    fn an_idle_session_only_ever_hibernates() {
+    fn an_idle_session_keeps_while_hibernate_is_not_built() {
         let rules = Rules::default();
-        let idle = session(Some(3 * DAY));
-        let expected = hibernate_or_keep(&idle);
-        assert_eq!(picked(idle, &rules), expected, "at 3 days");
-        assert_eq!(picked(session(Some(3 * DAY - 1)), &rules), Action::Keep);
-        assert_eq!(picked(session(None), &rules), Action::Keep);
         assert_eq!(
-            picked(session(Some(300 * DAY)), &rules),
-            hibernate_or_keep(&session(Some(300 * DAY)))
+            picked(session(Some(3 * DAY)), &rules),
+            Action::Keep,
+            "at 3 days"
         );
-        assert_ne!(picked(session(Some(300 * DAY)), &rules), Action::Close);
-    }
-
-    #[test]
-    fn sessions_preselect_nothing_while_hibernate_is_not_built() {
-        let idle = session(Some(300 * DAY));
-        if act::runs_on(&idle, Action::Hibernate) {
-            return;
-        }
+        assert_eq!(picked(session(Some(3 * DAY - 1)), &rules), Action::Keep);
+        assert_eq!(picked(session(Some(300 * DAY)), &rules), Action::Keep);
+        assert_eq!(picked(session(None), &rules), Action::Keep);
         let eager = Rules {
             agent_idle_days: 0,
             ..Rules::default()
         };
-        assert_eq!(picked(idle, &eager), Action::Keep);
+        assert_eq!(picked(session(Some(300 * DAY)), &eager), Action::Keep);
     }
 
     #[test]
@@ -375,15 +357,15 @@ mod tests {
         );
     }
 
+    /// The clean list asks a session to hibernate and else to close; while
+    /// hibernate is not built, it closes.
     #[test]
-    fn the_clean_list_hibernates_a_session_where_it_can_and_closes_it_otherwise() {
+    fn the_clean_list_closes_a_session_while_hibernate_is_not_built() {
         let busy = session(None);
-        let expected = if act::runs_on(&busy, Action::Hibernate) {
-            Action::Hibernate
-        } else {
+        assert_eq!(
+            picked(busy.clone(), &with_pin(&busy, Pin::Clean)),
             Action::Close
-        };
-        assert_eq!(picked(busy.clone(), &with_pin(&busy, Pin::Clean)), expected);
+        );
         let slack = app("Slack", 0);
         assert_eq!(
             picked(slack.clone(), &with_pin(&slack, Pin::Clean)),
@@ -429,14 +411,6 @@ mod tests {
 
     #[test]
     fn every_preselection_is_an_action_the_kind_offers() {
-        let kinds = [
-            Kind::AgentSession,
-            Kind::DevServer,
-            Kind::Daemon,
-            Kind::Other,
-            Kind::App,
-            Kind::System,
-        ];
         let eager = Rules {
             daemon_max_cpu_pct: f64::INFINITY,
             dev_server_min_age_hours: 0,
@@ -445,7 +419,7 @@ mod tests {
             messengers: vec!["Thing".into()],
             ..Rules::default()
         };
-        for kind in kinds {
+        for kind in Kind::ALL {
             let past = Item {
                 cpu_pct: Some(0.0),
                 idle_secs: Some(0),

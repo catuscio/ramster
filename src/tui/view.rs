@@ -23,7 +23,8 @@ const RAM_BAR: (u16, u16) = (8, 32);
 const POPUP_WIDTH: u16 = 100;
 /// `rule ` or `hand `: who chose a row, in the confirmation.
 const BY: u16 = 4;
-const DETAIL: u16 = 9;
+/// `999 processes`.
+const DETAIL: u16 = 13;
 const SIZE: u16 = 6;
 
 /// Draws `state` in `theme`'s colors; changes nothing.
@@ -349,7 +350,7 @@ fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
         };
         put(frame, Text::from(who), at(by_x, y), inner);
         let (detail, note) = match &p.result {
-            Ok((count, _)) => (format!("{count} procs"), String::new()),
+            Ok((count, _)) => (show::processes(*count), String::new()),
             Err(reason) => ("refused".to_owned(), format!("  {reason}")),
         };
         let room = usize::from(title_x.width).saturating_sub(note.len());
@@ -382,7 +383,7 @@ fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let total = format!(
         " Releases about {} from {}",
         size(Bytes(bytes)),
-        processes(procs)
+        show::processes(procs)
     );
     let line = Rect {
         y: y + 1,
@@ -418,31 +419,20 @@ fn status_line(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
 
 /// The keys of the mode, each with what it does; the ones that matter
 /// least come last.
-fn keys(state: &State) -> &'static [(&'static str, &'static str)] {
+fn keys(state: &State) -> Vec<(&'static str, &'static str)> {
     match state.mode {
-        Mode::Confirm => &[("y/enter", "run"), ("n/esc", "back"), ("q", "quit")],
-        Mode::Filter => &[
+        Mode::Confirm => vec![("y/enter", "run"), ("n/esc", "back"), ("q", "quit")],
+        Mode::Filter => vec![
             ("", "type to filter"),
             ("enter", "keep"),
             ("esc", "clear"),
             ("↑↓", "move"),
         ],
-        Mode::Browse if state.show_small => &[
+        Mode::Browse => vec![
             ("space/←→", "action"),
             ("tab/1-4", "tabs"),
             ("/", "filter"),
-            ("a", "fewer"),
-            ("K/C", "always"),
-            ("enter", "run"),
-            ("q", "quit"),
-            ("g", "graphs"),
-            ("[ ]", "window"),
-        ],
-        Mode::Browse => &[
-            ("space/←→", "action"),
-            ("tab/1-4", "tabs"),
-            ("/", "filter"),
-            ("a", "all"),
+            ("a", if state.show_small { "fewer" } else { "all" }),
             ("K/C", "always"),
             ("enter", "run"),
             ("q", "quit"),
@@ -457,7 +447,7 @@ fn keys(state: &State) -> &'static [(&'static str, &'static str)] {
 fn hints(state: &State, theme: Theme, width: u16) -> Text<'static> {
     let mut spans = Vec::new();
     let mut used = 0;
-    for &(key, what) in keys(state) {
+    for (key, what) in keys(state) {
         let gap = if spans.is_empty() { " " } else { "  " };
         let text = match key {
             "" => format!("{gap}{what}"),
@@ -473,13 +463,6 @@ fn hints(state: &State, theme: Theme, width: u16) -> Text<'static> {
         spans.push(Span::styled(text[cut..].to_owned(), theme.dim()));
     }
     Text::from(spans)
-}
-
-pub fn processes(count: usize) -> String {
-    match count {
-        1 => "1 process".to_owned(),
-        n => format!("{n} processes"),
-    }
 }
 
 #[cfg(test)]
@@ -579,8 +562,13 @@ mod tests {
         buffer(terminal)[(x, y as u16)].bg == want
     }
 
+    /// Sends `event`; these tests read the screen, not the effect.
+    fn send(state: &mut State, event: Event) {
+        let _ = update(state, event);
+    }
+
     fn press(state: &mut State, code: KeyCode) {
-        update(state, key(code));
+        send(state, key(code));
     }
 
     /// Shows `id`'s tab, puts the cursor on it and presses Right `presses`
@@ -839,14 +827,14 @@ mod tests {
     fn the_confirmation_is_a_popup_with_each_choice_its_targets_and_the_total() {
         let mut s = tall();
         choose(&mut s, &tree(200), 1);
-        update(&mut s, key(KeyCode::Enter));
+        send(&mut s, key(KeyCode::Enter));
         assert_eq!(s.mode, Mode::Confirm);
         let lines = screen(&draw(&s, 100, 30));
         let (top, popup) = find(&lines, "╭ Run these? ─");
         assert!(popup.starts_with("│ "), "over the list: {popup}");
         let (y, server) = find(&lines, "[kill     ] hand web  server.js");
         assert!(
-            server.contains("2 procs") && server.contains("350M"),
+            server.contains("2 processes") && server.contains("350M"),
             "{server}"
         );
         let (total, _) = find(&lines, " Releases about 350M from 2 processes");
@@ -855,9 +843,9 @@ mod tests {
         let left = column(&lines, top, "╭");
         assert!(left > 1 && left < 50, "centered, inside the list: {popup}");
 
-        update(&mut s, key(KeyCode::Esc));
+        send(&mut s, key(KeyCode::Esc));
         choose(&mut s, &tree(300), 1);
-        update(&mut s, key(KeyCode::Enter));
+        send(&mut s, key(KeyCode::Enter));
         let lines = screen(&draw(&s, 100, 30));
         find(&lines, "web  server.js");
         find(&lines, "Refactor billing");
@@ -873,7 +861,7 @@ mod tests {
         let pins = rules(&[(&server_key(), Pin::Clean), (&gradle, Pin::Keep)]);
         let mut s = State::new(snapshot, inventory, pins, size(CHROME + 40));
         choose(&mut s, &tree(460), 1);
-        update(&mut s, key(KeyCode::Enter));
+        send(&mut s, key(KeyCode::Enter));
         assert_eq!(s.mode, Mode::Confirm);
 
         let lines = screen(&draw(&s, 100, 30));
@@ -899,10 +887,10 @@ mod tests {
         );
         assert!(!popup.is_empty());
 
-        update(&mut s, key(KeyCode::Esc));
+        send(&mut s, key(KeyCode::Esc));
         choose(&mut s, &tree(200), 1);
         choose(&mut s, &tree(200), 1);
-        update(&mut s, key(KeyCode::Enter));
+        send(&mut s, key(KeyCode::Enter));
         let lines = screen(&draw(&s, 100, 30));
         let (_, server) = find(&lines, "web  server.js");
         assert!(
@@ -920,7 +908,7 @@ mod tests {
         let (snapshot, inventory) = listing(procs());
         let pins = rules(&[(&server_key(), Pin::Clean), (&gradle, Pin::Keep)]);
         let mut s = State::new(snapshot, inventory, pins, size(CHROME + 40));
-        update(&mut s, key(KeyCode::Char('2')));
+        send(&mut s, key(KeyCode::Char('2')));
         let lines = screen(&draw(&s, 100, 30));
         let (_, server) = find(&lines, "web  server.js");
         assert!(
@@ -936,7 +924,7 @@ mod tests {
         assert!(!worker.contains("always"), "{worker}");
 
         choose(&mut s, &tree(200), 0);
-        update(&mut s, key(KeyCode::Char('C')));
+        send(&mut s, key(KeyCode::Char('C')));
         let lines = screen(&draw(&s, 100, 30));
         let (_, server) = find(&lines, "web  server.js");
         assert!(!server.contains("always"), "C took it off: {server}");
@@ -951,8 +939,8 @@ mod tests {
             .to_vec();
         let (snapshot, inventory) = listing(machine);
         let mut s = State::new(snapshot, inventory, rules(&[]), size(CHROME + 40));
-        update(&mut s, key(KeyCode::Char('2')));
-        update(&mut s, key(KeyCode::Down));
+        send(&mut s, key(KeyCode::Char('2')));
+        send(&mut s, key(KeyCode::Down));
         let terminal = draw(&s, 100, 34);
         let lines = screen(&terminal);
         let (y, line) = find(&lines, "web  server.js :3000");
@@ -980,7 +968,7 @@ mod tests {
         ] {
             let lines = screen(&draw(&s, 80, 30));
             seen.push(lines.last().unwrap().clone());
-            update(&mut s, event);
+            send(&mut s, event);
         }
         let lines = screen(&draw(&s, 80, 30));
         seen.push(lines.last().unwrap().clone());
@@ -1014,7 +1002,7 @@ mod tests {
     fn the_filter_shows_matches_from_every_tab_each_section_with_its_titles() {
         let mut s = tall();
         for event in [key(KeyCode::Char('/'))].into_iter().chain(chars("gradle")) {
-            update(&mut s, event);
+            send(&mut s, event);
         }
         let terminal = draw(&s, 100, 30);
         let lines = screen(&terminal);
@@ -1030,10 +1018,10 @@ mod tests {
         assert!(!highlighted(&terminal, 1, "Sessions"), "no tab stands out");
 
         for _ in 0..6 {
-            update(&mut s, key(KeyCode::Backspace));
+            send(&mut s, key(KeyCode::Backspace));
         }
         for event in chars("tree:").into_iter().chain([key(KeyCode::Enter)]) {
-            update(&mut s, event);
+            send(&mut s, event);
         }
         let lines = screen(&draw(&s, 100, 40));
         find(&lines, " filter: tree:");
@@ -1046,7 +1034,7 @@ mod tests {
         find(&lines, "Refactor billing");
         find(&lines, "web  server.js");
 
-        update(&mut s, key(KeyCode::Esc));
+        send(&mut s, key(KeyCode::Esc));
         let terminal = draw(&s, 100, 30);
         let lines = screen(&terminal);
         assert!(lines[1].starts_with(" Sessions 1.7G │"), "{}", lines[1]);
@@ -1057,8 +1045,8 @@ mod tests {
     #[test]
     fn a_long_list_scrolls_with_the_cursor() {
         let mut s = state(CHROME + 4);
-        update(&mut s, key(KeyCode::Char('2')));
-        update(&mut s, key(KeyCode::End));
+        send(&mut s, key(KeyCode::Char('2')));
+        send(&mut s, key(KeyCode::End));
         let lines = screen(&draw(&s, 80, CHROME + 4));
         let (y, worker) = find(&lines, "worker --queue mail");
         assert!(worker.contains("70M"), "{worker}");
@@ -1152,11 +1140,11 @@ mod tests {
         let (y, ram) = find(&lines, "RAM ─");
         assert!(ram.contains("───"), "{ram}");
         assert!(y > find(&lines, CHART_TITLE).0);
-        update(&mut s, key(KeyCode::Char(']')));
+        send(&mut s, key(KeyCode::Char(']')));
         let lines = screen(&draw(&s, 120, 47));
         find(&lines, "[ ] last 7 days");
         find(&lines, "7d ago");
-        update(&mut s, key(KeyCode::Char(']')));
+        send(&mut s, key(KeyCode::Char(']')));
         let lines = screen(&draw(&s, 120, 47));
         find(&lines, "[ ] since boot");
         find(&lines, "boot, 10d ago");
@@ -1196,12 +1184,12 @@ mod tests {
         };
         let mut s = tall();
         absent(&screen(&draw(&s, 120, 47)), &["measured", "●"]);
-        update(&mut s, Event::Samples(vec![two_days_ago, just_now]));
+        send(&mut s, Event::Samples(vec![two_days_ago, just_now]));
         let lines = screen(&draw(&s, 120, 47));
         find(&lines, "[ ] last 24 hours");
         absent(&lines, &["measured", "●"]);
 
-        update(&mut s, key(KeyCode::Char(']')));
+        send(&mut s, key(KeyCode::Char(']')));
         let terminal = draw(&s, 120, 47);
         let lines = screen(&terminal);
         let (_, legend) = find(&lines, "░ cleaned");
@@ -1250,11 +1238,11 @@ mod tests {
         find(&lines, "Release preview");
         find(&lines, CHART_TITLE);
 
-        update(&mut s, key(KeyCode::Char('g')));
+        send(&mut s, key(KeyCode::Char('g')));
         let lines = screen(&draw(&s, 120, 47));
         absent(&lines, &["Release preview", CHART_TITLE, "after cleaning"]);
         find(&lines, "g shows graphs");
-        update(&mut s, key(KeyCode::Char('g')));
+        send(&mut s, key(KeyCode::Char('g')));
         let lines = screen(&draw(&s, 120, 47));
         find(&lines, "Release preview");
 
@@ -1301,25 +1289,25 @@ mod tests {
     fn tiny_terminals_draw_without_panicking() {
         let mut filtering = tall();
         for event in [key(KeyCode::Char('/'))].into_iter().chain(chars("web")) {
-            update(&mut filtering, event);
+            send(&mut filtering, event);
         }
         let mut confirming = tall();
         for _ in 0..3 {
-            update(&mut confirming, key(KeyCode::Char('a')));
+            send(&mut confirming, key(KeyCode::Char('a')));
         }
         choose(&mut confirming, &tree(200), 1);
         choose(&mut confirming, &tree(300), 1);
         choose(&mut confirming, &tree(460), 1);
-        update(&mut confirming, key(KeyCode::Enter));
+        send(&mut confirming, key(KeyCode::Enter));
         assert_eq!(confirming.mode, Mode::Confirm);
         let mut dev = tall();
-        update(&mut dev, key(KeyCode::Char('2')));
-        update(&mut dev, key(KeyCode::End));
+        send(&mut dev, key(KeyCode::Char('2')));
+        send(&mut dev, key(KeyCode::End));
         let mut system = tall();
-        update(&mut system, key(KeyCode::Char('4')));
-        update(&mut system, key(KeyCode::End));
+        send(&mut system, key(KeyCode::Char('4')));
+        send(&mut system, key(KeyCode::End));
         let mut boot = tall();
-        update(&mut boot, key(KeyCode::Char('[')));
+        send(&mut boot, key(KeyCode::Char('[')));
 
         for state in [tall(), filtering, confirming, dev, system, boot] {
             for theme in [Colors::True, Colors::Indexed, Colors::None].map(Theme::new) {

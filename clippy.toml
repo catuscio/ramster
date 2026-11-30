@@ -1,0 +1,14 @@
+disallowed-types = [
+    { path = "std::process::Command", reason = "no subprocess in ramster" },
+]
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "no subprocess in ramster" },
+    { path = "libc::system", reason = "no subprocess in ramster" },
+    { path = "libc::popen", reason = "no subprocess in ramster" },
+    { path = "libc::fork", reason = "no subprocess in ramster" },
+    { path = "libc::execv", reason = "no subprocess in ramster" },
+    { path = "libc::execve", reason = "no subprocess in ramster" },
+    { path = "libc::execvp", reason = "no subprocess in ramster" },
+    { path = "libc::posix_spawn", reason = "no subprocess in ramster" },
+    { path = "libc::posix_spawnp", reason = "no subprocess in ramster" },
+]

@@ -7,8 +7,8 @@ use ratatui::layout::Size;
 
 use crate::inventory;
 use crate::model::{
-    AgentMeta, Bytes, Host, Inventory, ItemId, ItemKey, OwnProc, Pid, Proc, ProcKey, Snapshot,
-    StartTime,
+    AgentMeta, AgentStatus, Bytes, Host, Inventory, ItemId, ItemKey, OwnProc, Pid, Proc, ProcKey,
+    Snapshot, StartTime,
 };
 use crate::rules::{Pin, Rules};
 
@@ -237,7 +237,7 @@ pub fn listing(procs: Vec<Proc>) -> (Snapshot, Inventory) {
     let agents = HashMap::from([(
         Pid(300),
         AgentMeta {
-            status: Some("idle".into()),
+            status: Some(AgentStatus::Idle),
             last_message_at: Some(NOW - 4 * DAY),
             title: Some("Refactor billing".into()),
             ..AgentMeta::default()

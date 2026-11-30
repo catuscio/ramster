@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::inventory;
-use crate::model::{AgentMeta, OwnProc, Pid, Snapshot};
+use crate::model::{AgentMeta, AgentStatus, OwnProc, Pid, Snapshot};
 
 const TAIL_BYTES: u64 = 4_000_000;
 const SAME_START_MS: i64 = 300_000;
 
-/// What Claude Code records about each running Claude process, read the way
-/// ram.py's `session_meta` reads it. Both files are internal formats, so a
-/// missing or unreadable one leaves its fields `None`.
+/// What Claude Code records about each running Claude process: its entry in
+/// the session registry, then the tail of the session's transcript. Both
+/// files are internal formats, so a missing or unreadable one leaves its
+/// fields `None`.
 pub fn read(snap: &Snapshot) -> HashMap<Pid, AgentMeta> {
     let claude = snap.home.join(".claude");
     let projects = project_dirs(&claude.join("projects"));
@@ -55,7 +56,7 @@ fn session_meta(pid: Pid, own: &OwnProc, claude: &Path, projects: &[PathBuf]) ->
         .filter(|r| (r.started_at.unwrap_or(0) - own.start.0 as i64 * 1000).abs() < SAME_START_MS);
     if let Some(r) = registry {
         meta.session_id = r.session_id;
-        meta.status = r.status;
+        meta.status = r.status.map(AgentStatus::from);
         meta.status_since = r.status_updated_at.filter(|&t| t != 0).map(|t| t / 1000);
     }
     if meta.session_id.as_deref().is_none_or(str::is_empty) {
@@ -95,7 +96,8 @@ fn session_meta(pid: Pid, own: &OwnProc, claude: &Path, projects: &[PathBuf]) ->
     meta
 }
 
-/// ram.py's `--(?:session-id|resume)[ =](\S+)` over the command line.
+/// The id after the first `--session-id` or `--resume` on the command line,
+/// joined to it by a space or `=`, up to the next whitespace.
 fn session_from_args(command: &str) -> Option<String> {
     command.match_indices("--").find_map(|(at, _)| {
         let rest = &command[at + 2..];
@@ -186,7 +188,9 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use crate::model::{AgentMeta, Bytes, Host, OwnProc, Pid, Proc, Snapshot, StartTime};
+    use crate::model::{
+        AgentMeta, AgentStatus, Bytes, Host, OwnProc, Pid, Proc, Snapshot, StartTime,
+    };
 
     use super::read;
 
@@ -302,7 +306,7 @@ mod tests {
             meta[&Pid(10)],
             AgentMeta {
                 session_id: Some("s-ten".into()),
-                status: Some("idle".into()),
+                status: Some(AgentStatus::Idle),
                 status_since: Some(1_767_320_000),
                 last_message_at: Some(1_767_324_600),
                 title: Some("Named by hand".into()),
@@ -321,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn epoch_secs_matches_python_fromisoformat() {
+    fn epoch_secs_reads_iso_8601_with_fractions_and_offsets() {
         use super::epoch_secs;
         assert_eq!(epoch_secs("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(epoch_secs("2000-02-29T23:59:59Z"), Some(951_868_799));

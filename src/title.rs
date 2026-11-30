@@ -80,7 +80,7 @@ pub fn title_parts<'a>(item: &'a Item, snapshot: &Snapshot) -> Parts<'a> {
 /// working directory and two spaces, then `dev_command`'s words one space
 /// apart. The folder is left out when it is `/` or home, or when the
 /// command already names it.
-pub fn dev_parts(cwd: Option<&Path>, home: &Path, args: &[String]) -> Vec<(Role, String)> {
+fn dev_parts(cwd: Option<&Path>, home: &Path, args: &[String]) -> Vec<(Role, String)> {
     let words = command(args);
     let folder = cwd
         .filter(|&dir| dir != home)
