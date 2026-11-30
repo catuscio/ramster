@@ -79,6 +79,8 @@ RAMster가 실행 중인 세션, Finder·Dock·loginwindow 같은 시스템 앱,
 | 이만큼 유휴인 에이전트 세션을 휴면 | 3일 | `agent_idle_days` |
 | 이만큼 이상 쥔 메신저 앱을 재시작 | 1GB | `messenger_min_gb`, `messengers` |
 
+기준값은 launchd 작업을 미리 고르지 않습니다. 포트를 여는 LaunchAgent 같은 것은 일부러 터미널 없이 도는 것이기 때문입니다.
+
 설정은 `~/.config/ramster/config.toml`에 있습니다. `K`나 `C`를 처음 누를 때 파일이 생깁니다. 파일이 없으면 기본값을 씁니다.
 
 두 목록이 기준값보다 우선합니다. **항상 유지**에 넣은 것은 어떤 규칙에도 걸리지 않고, **항상 정리**에 넣은 것은 매번 선택됩니다. 목록의 항목은 대상이 다시 시작돼도 바뀌지 않는 key입니다. 예: `app:Slack`, `dev:~/work/shop-api::manage.py runserver :8000`.
@@ -145,7 +147,7 @@ RAMster는 그 영역이 1GiB 이상일 때 크기와 하루 증가량을 보여
 
 ## 재시작과 복원
 
-> 이 부분은 실험 단계입니다. 모의 실행은 검증했습니다. 실제 재시작과 그 뒤의 복원은 아직 충분히 검증되지 않았습니다. 처음 쓰기 전에 모의 실행 결과를 읽어 보세요.
+> 이 부분은 실험 단계입니다. 이 저장소의 검증은 모의 실행만 돌립니다. 실제 재시작, 로그인 후 복원, cmux의 휴면과 닫기는 어떤 검증도 실제로 실행해 보지 않았습니다. 처음 쓰기 전에 `ramster reboot --dry-run`을 실행해 결과를 읽어 보세요.
 
 ```sh
 ramster reboot --dry-run     # 일어날 일을 전부 출력만 하고 아무것도 바꾸지 않음
@@ -153,20 +155,22 @@ ramster reboot               # TUI에서 고른 뒤 재시작
 ramster reboot --yes         # 규칙이 고른 대로 진행. 스크립트와 에이전트용
 ```
 
-`ramster reboot`는 고른 것을 정리하고, 실행 중인 것을 기록하고, 취소할 수 있는 10초 카운트다운을 보여 준 뒤 macOS에 재시작을 요청합니다. 로그인하면 `ramster restore`가 한 번 저절로 실행됩니다.
+`ramster reboot`는 실행 중인 것을 기록하고, 취소할 수 있는 10초 카운트다운을 보여 준 뒤, 고른 것을 정리하고 macOS에 재시작을 요청합니다. 로그인하면 `ramster restore`가 한 번 저절로 실행됩니다.
 
 | 대상 | 돌아오는 방식 |
 |---|---|
 | cmux 창, 분할, 탭, 에이전트 세션 | cmux가 스스로 복원 |
 | 실행 중이던 앱 | RAMster가 다시 엶 |
-| 개발 서버 | RAMster가 서버마다 cmux 탭을 만들어 실행 |
+| 개발 서버 | RAMster가 서버마다 cmux 탭을 만들어 원래 폴더에서 원래 명령으로 실행. 환경 변수는 복원되지 않음 |
 | cmux가 이어 주지 않는 세션 | 보고서에 붙여 넣을 명령을 적어 줌 |
 | 진행 중이던 턴, 백그라운드 작업 | 돌아오지 않음 |
 | 정리하기로 고른 것 | 다시 띄우지 않음 |
 
-무엇이 돌아왔고 무엇이 돌아오지 않았는지는 `~/.local/state/ramster/restore-report.txt`에 적힙니다. 앱이 재시작을 막으면 `ramster reboot`는 복원 예약을 취소하고 아직 실행 중인 앱을 알려 줍니다.
+무엇이 돌아왔고 무엇이 돌아오지 않았는지는 `~/.local/state/ramster/restore-report.txt`에 적힙니다. 1분이 지나도 macOS가 재시작하지 않으면 `ramster reboot`는 아직 실행 중인 앱을 알려 줍니다. 복원 예약은 그대로 남고, 하루 안에 실제로 재시작했을 때만 실행됩니다. `ramster restore --cancel`로 예약을 취소할 수 있습니다.
 
-다른 에이전트 세션이 작업 중이면 `ramster reboot`는 멈춥니다. `--force`를 주면 이 확인을 건너뜁니다.
+다른 에이전트 세션이 작업 중이면 `ramster reboot`는 멈춥니다. `--force`를 주면 이 확인을 건너뜁니다. Codex 세션은 작업 중인지 알 수 없어서 이 확인에 걸리지 않습니다.
+
+터미널 없이 실행할 때는 `--yes`가 있어야 합니다. `--yes`를 주면 규칙이 고른 대로 진행하고 시스템 알림 창에서 카운트다운합니다. 아무도 취소를 누르지 않으면 재시작합니다.
 
 복원은 `~/Library/LaunchAgents/ramster.restore.plist`의 launch agent가 실행합니다. RAMster는 재시작 전에 이 파일을 쓰고, 복원이 끝나면 지웁니다.
 
@@ -176,7 +180,7 @@ ramster reboot --yes         # 규칙이 고른 대로 진행. 스크립트와 �
 
 세션의 제목, 상태, 마지막 메시지 시각은 Claude Code가 `~/.claude` 아래에 남기는 파일에서 읽습니다.
 
-세션이 cmux에서 돌면 RAMster는 그 탭에 작용합니다.
+세션이 cmux에서 돌면 RAMster는 그 탭에 작용합니다. 이 두 동작은 실험 단계입니다.
 
 - **hibernate**는 cmux에 에이전트를 멈추고 탭은 남겨 두라고 요청합니다. 탭을 다시 열면 cmux가 세션을 이어 줍니다. 에이전트가 화면에 보이거나, 작업 중이거나, 백그라운드 작업이 있으면 cmux가 거절하고, RAMster는 cmux가 한 말을 그대로 보고합니다.
 - **close**는 탭을 닫습니다.
@@ -190,7 +194,7 @@ cmux 밖에서는 **close**가 세션의 프로세스 트리를 종료하고, **
 - 확인하지 않은 것은 종료하지 않습니다. 규칙대로 진행하는 `ramster reboot --yes`만 예외입니다.
 - 앱, 자신이 실행 중인 세션, 시스템 앱, 다른 사용자의 프로세스에는 신호를 보내지 않습니다.
 
-이 중 둘은 컴파일러가 지킵니다. `src/sys` 밖의 `unsafe` 코드는 빌드가 거부하고, cmux 모듈 밖의 `std::process::Command`는 clippy가 거부합니다.
+이 중 둘은 도구가 지킵니다. `src/sys` 밖의 `unsafe` 코드는 컴파일러가 거부하고, cmux 모듈 밖의 `std::process::Command`는 clippy가 거부합니다.
 
 ## 파일
 
@@ -212,13 +216,17 @@ cargo clippy --all-targets -- -D warnings
 
 ```sh
 python3 scripts/check_apply.py
+python3 scripts/check_reboot.py     # 모의 실행만 하므로 재시작할 수 없음
 ```
+
+`scripts/release.sh <태그> <폴더>`는 중립 폴더에서 릴리스 압축 파일을 만들어, 빌드한 기계의 경로가 바이너리에 남지 않게 합니다.
 
 ## 제거
 
 ```sh
 rm ~/.local/bin/ramster
 rm -rf ~/.config/ramster ~/.local/state/ramster
+rm -f ~/Library/LaunchAgents/ramster.restore.plist
 ```
 
 ## 라이선스
