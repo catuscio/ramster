@@ -192,7 +192,6 @@ pub enum Action {
 
 impl Action {
     /// Every action, in declaration order.
-    #[cfg(test)]
     pub const ALL: [Action; 6] = [
         Action::Keep,
         Action::Kill,
@@ -233,7 +232,6 @@ impl fmt::Display for Action {
 
 impl Kind {
     /// Every kind, in declaration order.
-    #[cfg(test)]
     pub const ALL: [Kind; 6] = [
         Kind::AgentSession,
         Kind::DevServer,

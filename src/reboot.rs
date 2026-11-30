@@ -17,6 +17,7 @@ use ratatui::crossterm::terminal;
 use crate::act::{self, Request};
 use crate::agents::Transcripts;
 use crate::cmux::Cmux;
+use crate::help::{self, Command};
 use crate::inventory::{self, Tree};
 use crate::model::{Action, AgentStatus, Inventory, Item, Kind, Protected};
 use crate::restore::{self, Paths, State, Status, Unresumed};
@@ -26,7 +27,7 @@ use crate::{history, show, sys, tui};
 
 pub const USAGE: &str = "ramster reboot [--dry-run] [--yes] [--force] [<id>=<action> ...]";
 /// Seconds the person has to cancel.
-const COUNTDOWN: u64 = 10;
+pub const COUNTDOWN: u64 = 10;
 /// How long a restart gets to end this process before an app is taken to
 /// have stopped it.
 const BLOCKED_AFTER: Duration = Duration::from_secs(60);
@@ -285,17 +286,14 @@ fn abandon(paths: &Paths, agent: &Path, state: &State) {
 pub fn run(args: &[&str], rules: Rules, config: &Path, dir: &Path, agents: &Path) -> ExitCode {
     let args = match Args::parse(args) {
         Ok(args) => args,
-        Err(why) => {
-            eprintln!("ramster reboot: {why}\nusage: {USAGE}");
-            return ExitCode::from(2);
-        }
+        Err(why) => return help::bad(Command::Reboot, &why),
     };
     let interactive = !args.yes && io::stdin().is_terminal() && io::stdout().is_terminal();
     if interactive && !args.requests.is_empty() {
-        eprintln!(
-            "ramster reboot: <id>=<action> goes with --yes; on a terminal, choose in the list\nusage: {USAGE}"
+        return help::bad(
+            Command::Reboot,
+            "<id>=<action> goes with --yes; on a terminal, choose in the list",
         );
-        return ExitCode::from(2);
     }
     let history = history::path(dir);
     let picked = if interactive {

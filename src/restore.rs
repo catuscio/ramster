@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::act::Request;
 use crate::cmux::{self, Call, Cmux};
+use crate::help::{self, Command};
 use crate::inventory::{self, Tree};
 use crate::model::{Action, Inventory, ItemId, ItemKey, Kind, Protected, Snapshot};
 use crate::title;
@@ -799,10 +800,7 @@ impl Args {
 pub fn run(args: &[&str], dir: &Path, agents: &Path) -> ExitCode {
     let args = match Args::parse(args) {
         Ok(args) => args,
-        Err(why) => {
-            eprintln!("ramster restore: {why}\nusage: {USAGE}");
-            return ExitCode::from(2);
-        }
+        Err(why) => return help::bad(Command::Restore, &why),
     };
     let paths = match &args.state {
         Some(state) => Paths {

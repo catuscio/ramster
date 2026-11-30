@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::act::{Outcome, Request};
 use crate::agents::Transcripts;
 use crate::config::{self, Config};
+use crate::help::{self, Command};
 use crate::model::{Action, Inventory, Item, ItemId, ItemKey, Kind, Protected, total};
 use crate::rules::{self, Pin, Rules};
 use crate::run::{self, Options};
@@ -62,10 +63,7 @@ pub fn sample(history: &Path) -> ExitCode {
 pub fn rule(args: &[&str], path: &Path) -> ExitCode {
     let command = match RuleArgs::parse(args) {
         Ok(command) => command,
-        Err(why) => {
-            eprintln!("ramster rule: {why}\n{}", rule_help(path));
-            return ExitCode::from(2);
-        }
+        Err(why) => return help::bad(Command::Rule, &why),
     };
     let mut rules = match config::load(path) {
         Ok(rules) => rules,
@@ -117,17 +115,6 @@ fn pinned(now: Option<Pin>, was: Option<Pin>) -> &'static str {
     }
 }
 
-fn rule_help(path: &Path) -> String {
-    format!(
-        "usage: {RULE_USAGE}\n\
-         keep and clean put each key on that list and off the other, whatever the\n\
-         thresholds say; forget takes it off both. A key is an item's \"key\" in\n\
-         `ramster list --json`: app:<name>, session:<id> or dev:<folder>::<command>.\n\
-         Changing the rules rewrites {} whole, and comments in it are lost.",
-        path.display()
-    )
-}
-
 #[derive(Debug, PartialEq)]
 enum RuleArgs {
     List {
@@ -165,10 +152,7 @@ impl RuleArgs {
 pub fn apply(args: &[&str], history: &Path) -> ExitCode {
     let args = match ApplyArgs::parse(args) {
         Ok(args) => args,
-        Err(why) => {
-            eprintln!("ramster apply: {why}\nusage: {APPLY_USAGE}");
-            return ExitCode::from(2);
-        }
+        Err(why) => return help::bad(Command::Apply, &why),
     };
     let run = run::run(&args.requests, args.options, history);
     let reports: Vec<Report> = args
@@ -257,7 +241,7 @@ pub fn print_json(value: &impl serde::Serialize) -> ExitCode {
     })
 }
 
-fn emit(write: impl FnOnce(&mut io::StdoutLock) -> io::Result<()>) -> ExitCode {
+pub fn emit(write: impl FnOnce(&mut io::StdoutLock) -> io::Result<()>) -> ExitCode {
     let mut out = io::stdout().lock();
     match write(&mut out).and_then(|()| out.flush()) {
         Ok(()) => ExitCode::SUCCESS,
