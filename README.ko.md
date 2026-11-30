@@ -94,7 +94,7 @@ ramster rule forget app:Slack
 
 ## 명령줄
 
-TUI가 하는 일은 전부 명령으로도 할 수 있습니다.
+TUI가 하는 일은 전부 명령으로도 할 수 있습니다. 명령마다 도움말이 있습니다: `ramster apply --help`.
 
 ```sh
 ramster list                      # 같은 묶음을 텍스트로

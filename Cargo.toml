@@ -1,6 +1,6 @@
 [package]
 name = "ramster"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 # Let chains (`if let ... && let ...`) are stable from 1.88, which ratatui 0.30 needs too.
 rust-version = "1.88"

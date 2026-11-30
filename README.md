@@ -112,7 +112,7 @@ RAMster rewrites the whole file when a rule changes, so comments in the file are
 
 ## Command line
 
-Every command that the TUI runs is also a command.
+Every command that the TUI runs is also a command, and each command has its own help: `ramster apply --help`.
 
 ```sh
 ramster list                      # the same groups as text
