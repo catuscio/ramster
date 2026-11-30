@@ -13,8 +13,12 @@ ANSI = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-B]|\x1b[=>78]")
 LEAVE_ALT_SCREEN = b"\x1b[?1049l"
 
 
-def drive(binary, env, keys, rows=45, cols=150, limit=30):
-    """Run `binary` in a pty, send `keys` (bytes, pause) in order, return (exit code, output)."""
+def drive_marked(binary, env, keys, rows=45, cols=150, limit=30):
+    """Run `binary` in a pty and send `keys` (bytes, pause) in order.
+
+    Returns (exit code, output, marks) where marks[i] is the output length when
+    key i was sent, so a caller can look at what was drawn after a given key.
+    """
     pid, fd = pty.fork()
     if pid == 0:
         os.execve(binary, [binary], env)
@@ -41,7 +45,9 @@ def drive(binary, env, keys, rows=45, cols=150, limit=30):
 
     pump(6, until=b"RAM")
     pump(0.6)
+    marks = []
     for data, pause in keys:
+        marks.append(len(out))
         try:
             os.write(fd, data)
         except OSError:
@@ -53,11 +59,16 @@ def drive(binary, env, keys, rows=45, cols=150, limit=30):
     for _ in range(30):
         done, status = os.waitpid(pid, os.WNOHANG)
         if done:
-            return os.waitstatus_to_exitcode(status), out
+            return os.waitstatus_to_exitcode(status), out, marks
         time.sleep(0.1)
     os.kill(pid, signal.SIGKILL)
     os.waitpid(pid, 0)
-    return None, out
+    return None, out, marks
+
+
+def drive(binary, env, keys, **size):
+    code, out, _ = drive_marked(binary, env, keys, **size)
+    return code, out
 
 
 def after_tui(out):
