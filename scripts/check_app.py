@@ -8,31 +8,20 @@ Exits 1 if any check fails.
 import json
 import os
 import subprocess
-import sys
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "release", "ramster")
+import _common
+from _common import check, items, one, run_checks, src_texts
+
 CANDIDATES = ["Chess", "Stickies", "Calculator", "Dictionary"]
-FAILS = []
 
 
 def sh(*cmd):
     return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
 
 
-def check(name, ok, detail=""):
-    print("%s  %-44s %s" % ("PASS" if ok else "FAIL", name, detail))
-    if not ok:
-        FAILS.append(name)
-
-
 def pids_of(app):
     return [int(x) for x in sh("pgrep", "-f", "/System/Applications/%s.app/Contents/MacOS/" % app).split()]
-
-
-def items():
-    return json.loads(subprocess.run([BIN, "list", "--json"], capture_output=True, text=True).stdout)["items"]
 
 
 def find(title):
@@ -40,12 +29,8 @@ def find(title):
 
 
 def apply(*args):
-    run = subprocess.run([BIN, "apply", "--json", *args], capture_output=True, text=True)
-    try:
-        res = json.loads(run.stdout)
-    except ValueError:
-        res = None
-    return run.returncode, (res[0] if isinstance(res, list) and len(res) == 1 else {})
+    code, res = _common.apply(*args)
+    return code, one(res)
 
 
 def launch(app):
@@ -111,15 +96,9 @@ def main():
     wrong = [i["title"] for i in ordinary if i.get("protected") == "not_ours"]
     check("no /Applications app is marked not_ours", bool(ordinary) and not wrong, "%d apps, wrong %s" % (len(ordinary), wrong))
 
-    spawns = []
-    for base, _, files in os.walk(os.path.join(ROOT, "src")):
-        for name in files:
-            if name.endswith(".rs") and "Command::new" in open(os.path.join(base, name)).read():
-                spawns.append(name)
+    spawns = [os.path.basename(rel) for rel, text in src_texts() if rel.endswith(".rs") and "Command::new" in text]
     check("no subprocess in src", not spawns, ", ".join(spawns) or "none")
 
 
 if __name__ == "__main__":
-    main()
-    print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
-    sys.exit(1 if FAILS else 0)
+    run_checks(main)

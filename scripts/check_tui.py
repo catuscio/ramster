@@ -9,74 +9,19 @@ The TUI runs every chosen row when `y` is pressed, including rows the rules
 preselected. So every run here uses a config whose rules match nothing, and
 the script refuses to open the TUI if anything is preselected anyway.
 """
-import json
-import os
 import re
-import signal
-import subprocess
-import sys
-import tempfile
-import time
 import uuid
 
 import _pty
+from _common import (BIN, alive, check, items, neutral_env, nothing_preselected, orphan, ramster, run_checks,
+                     tagged_sleeper, wait_item)
 from _pty import LEAVE_ALT_SCREEN, after_tui
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "release", "ramster")
-FAILS = []
-STARTED = []
-NEUTRAL = """daemon_max_cpu_pct = 0.0
-dev_server_min_age_hours = 1000000
-agent_idle_days = 1000000
-messenger_min_gb = 1000000.0
-messengers = []
-keep = []
-clean = []
-"""
-CONFIG_DIR = tempfile.mkdtemp(prefix="ramster-check-tui-")
-with open(os.path.join(CONFIG_DIR, "config.toml"), "w") as fh:
-    fh.write(NEUTRAL)
-ENV = dict(os.environ, TERM="xterm-256color", RAMSTER_CONFIG=os.path.join(CONFIG_DIR, "config.toml"))
-
-
-def check(name, ok, detail=""):
-    print("%s  %-44s %s" % ("PASS" if ok else "FAIL", name, detail))
-    if not ok:
-        FAILS.append(name)
-
-
-def orphan(token):
-    """Start a sleeping Python process reparented to launchd, tagged with `token`."""
-    code = "import time; time.sleep(600)  # %s" % token
-    r, w = os.pipe()
-    middle = os.fork()
-    if middle == 0:
-        os.setsid()
-        p = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.write(w, str(p.pid).encode())
-        os._exit(0)
-    os.waitpid(middle, 0)
-    os.close(w)
-    pid = int(os.read(r, 32))
-    os.close(r)
-    STARTED.append(pid)
-    return pid
-
-
-def alive(pid):
-    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    return bool(out) and not out.startswith("Z")
+ENV = neutral_env(TERM="xterm-256color")
 
 
 def listed(pid):
-    for _ in range(20):
-        out = subprocess.run([BIN, "list", "--json"], capture_output=True, text=True, env=ENV).stdout
-        if any(i["id"].startswith("tree:%d@" % pid) for i in json.loads(out)["items"]):
-            return True
-        time.sleep(0.25)
-    return False
+    return wait_item(pid, ENV) is not None
 
 
 def drive(keys):
@@ -84,17 +29,12 @@ def drive(keys):
 
 
 def main():
-    listing = subprocess.run([BIN, "list", "--json"], capture_output=True, text=True, env=ENV)
-    chosen = [i["id"] for i in json.loads(listing.stdout)["items"] if i["preselected"] != "keep"] \
-        if listing.returncode == 0 else ["list failed: %s" % listing.stderr.strip()[:80]]
-    check("nothing is preselected under the neutral config", not chosen, str(chosen[:5]))
-    if chosen:
-        print("refusing to drive the TUI: pressing y would run rows this script did not choose")
+    if not nothing_preselected(ENV):
         return
 
     # 1. filter to a test process, select it, confirm, and it ends
     token = "ramster-check-" + uuid.uuid4().hex[:10]
-    target = orphan(token)
+    target = orphan(tagged_sleeper(token))
     check("test process is listed", listed(target), "pid %d" % target)
     code, out = drive([(b"/" + token.encode() + b"\r", 0.8), (b" ", 0.5), (b"\r", 0.8), (b"y", 1.0)])
     text = after_tui(out)
@@ -109,7 +49,7 @@ def main():
 
     # 2. select, then quit: nothing is signalled
     token = "ramster-check-" + uuid.uuid4().hex[:10]
-    target = orphan(token)
+    target = orphan(tagged_sleeper(token))
     check("second test process is listed", listed(target))
     code, out = drive([(b"/" + token.encode() + b"\r", 0.8), (b" ", 0.5), (b"q", 0.5)])
     check("quit exits 0", code == 0, "exit %r" % code)
@@ -131,8 +71,7 @@ def main():
     check("its outcome line is printed", "tree:%d@" % target in after_tui(out))
 
     # 4. the current session's row refuses every change
-    items = json.loads(subprocess.run([BIN, "list", "--json"], capture_output=True, text=True, env=ENV).stdout)["items"]
-    mine = [i for i in items if i["kind"] == "agent_session" and i.get("protected") == "current_session"]
+    mine = [i for i in items(ENV) if i["kind"] == "agent_session" and i.get("protected") == "current_session"]
     if mine:
         root = int(re.match(r"tree:(\d+)@", mine[0]["id"]).group(1))
         needle = mine[0]["id"].split("@")[0].encode()
@@ -144,23 +83,12 @@ def main():
         check("current session item found", False)
 
     # 5. not a terminal: same sections as `list`
-    piped = subprocess.run([BIN], capture_output=True, text=True, env=ENV).stdout
-    plain = subprocess.run([BIN, "list"], capture_output=True, text=True, env=ENV).stdout
+    piped = ramster(env=ENV).stdout
+    plain = ramster("list", env=ENV).stdout
     heads = lambda t: [re.sub(r"[\d.]+[KMG]?", "#", l) for l in t.splitlines() if l and not l.startswith(" ")][:8]
     check("piped output is the list", piped.startswith("RAM ") and heads(piped)[1:] == heads(plain)[1:],
           "%s" % heads(piped)[:3])
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    finally:
-        for pid in STARTED:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        os.remove(os.path.join(CONFIG_DIR, "config.toml"))
-        os.rmdir(CONFIG_DIR)
-    print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
-    sys.exit(1 if FAILS else 0)
+    run_checks(main)

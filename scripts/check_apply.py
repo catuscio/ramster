@@ -6,79 +6,18 @@ launchd and shows up as its own item). Nothing else is signalled: real ids
 are only ever passed with --dry-run.
 Exits 1 if any check fails.
 """
-import json
-import os
-import signal
-import subprocess
 import sys
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "release", "ramster")
-FAILS = []
-STARTED = []
+from _common import alive, apply, check, children, item_of, items, one, orphan, ramster, run_checks, src_texts
 
-SLEEPER = "import time; time.sleep(600)"
-PARENT = "import subprocess, time; subprocess.Popen(['/bin/sleep', '600']); time.sleep(600)"
-STUBBORN = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"
-
-
-def check(name, ok, detail=""):
-    print("%s  %-40s %s" % ("PASS" if ok else "FAIL", name, detail))
-    if not ok:
-        FAILS.append(name)
-
-
-def orphan(code):
-    """Start `python -c code` reparented to launchd and return its pid."""
-    r, w = os.pipe()
-    middle = os.fork()
-    if middle == 0:
-        os.setsid()
-        p = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.write(w, str(p.pid).encode())
-        os._exit(0)
-    os.waitpid(middle, 0)
-    os.close(w)
-    pid = int(os.read(r, 32))
-    os.close(r)
-    STARTED.append(pid)
-    return pid
-
-
-def alive(pid):
-    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    return bool(out) and not out.startswith("Z")
-
-
-def children(pid):
-    return [int(x) for x in subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()]
-
-
-def items():
-    return json.loads(subprocess.run([BIN, "list", "--json"], capture_output=True, text=True).stdout)["items"]
+SLEEPER = [sys.executable, "-c", "import time; time.sleep(600)"]
+PARENT = [sys.executable, "-c", "import subprocess, time; subprocess.Popen(['/bin/sleep', '600']); time.sleep(600)"]
+STUBBORN = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"]
 
 
 def item_id(pid):
-    for _ in range(20):
-        for i in items():
-            if i["id"].startswith("tree:%d@" % pid):
-                return i["id"]
-        time.sleep(0.25)
-    raise SystemExit("pid %d never showed up as an item" % pid)
-
-
-def apply(*args):
-    run = subprocess.run([BIN, "apply", "--json", *args], capture_output=True, text=True)
-    try:
-        return run.returncode, json.loads(run.stdout)
-    except ValueError:
-        return run.returncode, None
-
-
-def one(result):
-    return result[0] if isinstance(result, list) and len(result) == 1 else {}
+    return item_of(pid)["id"]
 
 
 def main():
@@ -139,7 +78,7 @@ def main():
     for label, args in (("no requests", []), ("nonsense", ["nonsense"]),
                         ("valid plus malformed", ["%s=kill" % real, "tree:abc=kill"]),
                         ("unknown action", ["%s=explode" % real])):
-        run = subprocess.run([BIN, "apply", *args], capture_output=True, text=True)
+        run = ramster("apply", *args)
         check("usage error: %s" % label, run.returncode == 2 and alive(sleeper),
               "exit %d alive=%s" % (run.returncode, alive(sleeper)))
 
@@ -189,29 +128,12 @@ def main():
     else:
         check("current session item found", False, "no agent_session marked current_session")
 
-    spawns, unsafe = [], []
-    for base, _, files in os.walk(os.path.join(ROOT, "src")):
-        for name in files:
-            path = os.path.join(base, name)
-            text = open(path).read()
-            rel = os.path.relpath(path, ROOT)
-            if "Command::new" in text:
-                spawns.append(rel)
-            if "unsafe" in text and not rel.startswith("src/sys/"):
-                unsafe.append(rel)
+    sources = list(src_texts())
+    spawns = [rel for rel, text in sources if "Command::new" in text]
+    unsafe = [rel for rel, text in sources if "unsafe" in text and not rel.startswith("src/sys/")]
     check("no subprocess in src", not spawns, ", ".join(spawns) or "none")
     check("unsafe only under src/sys", not unsafe, ", ".join(unsafe) or "none")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    finally:
-        for pid in STARTED:
-            for target in children(pid) + [pid]:
-                try:
-                    os.kill(target, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-    print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
-    sys.exit(1 if FAILS else 0)
+    run_checks(main, kill_children=True)

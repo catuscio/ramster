@@ -9,46 +9,26 @@ that it is this script's own process. Exits 1 if any check fails.
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
-import tempfile
 import time
 import tomllib
 import uuid
 
+import _common
 import _pty
+from _common import (BIN, alive, check, config_text, free_port, orphan, preselected, run_checks, tagged_sleeper,
+                     temp_dir, wait_port)
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "release", "ramster")
 REAL_CONFIG_DIR = os.path.expanduser("~/.config/ramster")
-WORK = os.path.realpath(tempfile.mkdtemp(prefix="ramster-check-rules-"))
+WORK = temp_dir("ramster-check-rules-")
 CONFIG = os.path.join(WORK, "config.toml")
 ENV = dict(os.environ, TERM="xterm-256color", RAMSTER_CONFIG=CONFIG)
-NEUTRAL = {
-    "daemon_max_cpu_pct": 0.0,
-    "dev_server_min_age_hours": 1000000,
-    "agent_idle_days": 1000000,
-    "messenger_min_gb": 1000000.0,
-    "messengers": [],
-    "keep": [],
-    "clean": [],
-}
-FAILS = []
-STARTED = []
-
-
-def check(name, ok, detail=""):
-    print("%s  %-46s %s" % ("PASS" if ok else "FAIL", name, detail))
-    if not ok:
-        FAILS.append(name)
 
 
 def write_config(**overrides):
-    values = dict(NEUTRAL, **overrides)
     with open(CONFIG, "w") as fh:
-        for key, value in values.items():
-            fh.write("%s = %s\n" % (key, json.dumps(value)))
+        fh.write(config_text(**overrides))
 
 
 def read_config():
@@ -57,58 +37,15 @@ def read_config():
 
 
 def ramster(*args):
-    return subprocess.run([BIN, *args], capture_output=True, text=True, env=ENV)
+    return _common.ramster(*args, env=ENV)
 
 
 def items():
-    return json.loads(ramster("list", "--json").stdout)["items"]
-
-
-def orphan(argv, cwd):
-    r, w = os.pipe()
-    middle = os.fork()
-    if middle == 0:
-        os.setsid()
-        p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.write(w, str(p.pid).encode())
-        os._exit(0)
-    os.waitpid(middle, 0)
-    os.close(w)
-    pid = int(os.read(r, 32))
-    os.close(r)
-    STARTED.append(pid)
-    return pid
-
-
-def alive(pid):
-    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    return bool(out) and not out.startswith("Z")
+    return _common.items(ENV)
 
 
 def item_of(pid):
-    for _ in range(24):
-        for i in items():
-            if i["id"].startswith("tree:%d@" % pid):
-                return i
-        time.sleep(0.25)
-    raise SystemExit("pid %d never showed up as an item" % pid)
-
-
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
-def wait_port(port, want_open):
-    for _ in range(50):
-        with socket.socket() as s:
-            if (s.connect_ex(("127.0.0.1", port)) == 0) == want_open:
-                return
-        time.sleep(0.1)
+    return _common.item_of(pid, ENV, tries=24)
 
 
 def main():
@@ -116,7 +53,7 @@ def main():
     token = "ramster-rules-" + uuid.uuid4().hex[:10]
     port = free_port()
     server_argv = [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"]
-    sleeper_argv = [sys.executable, "-c", "import time; time.sleep(600)  # %s" % token]
+    sleeper_argv = tagged_sleeper(token)
 
     # defaults: a config path that does not exist
     run = ramster("list", "--json")
@@ -209,7 +146,7 @@ def main():
 
     # TUI: a clean-list row is already chosen; Enter and y run it without any selection key
     write_config(clean=[b["key"]])
-    chosen = [i["id"] for i in items() if i["preselected"] != "keep"]
+    chosen = preselected(ENV)
     only_mine = chosen == [item_of(sleeper)["id"]]
     check("exactly this script's process is preselected", only_mine, str(chosen))
     if only_mine:
@@ -231,16 +168,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    finally:
-        for pid in STARTED:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        for name in os.listdir(WORK):
-            os.remove(os.path.join(WORK, name))
-        os.rmdir(WORK)
-    print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
-    sys.exit(1 if FAILS else 0)
+    run_checks(main)

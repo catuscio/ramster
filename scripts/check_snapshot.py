@@ -6,25 +6,15 @@ listening port are known. Exits 1 if any check fails.
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
-import tempfile
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "release", "ramster")
-FAILS = []
+from _common import BIN, check, free_port, run_checks, src_texts, temp_dir, wait_port
 
 
 def sh(*cmd):
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace").stdout
-
-
-def check(name, ok, detail):
-    print("%s  %-34s %s" % ("PASS" if ok else "FAIL", name, detail))
-    if not ok:
-        FAILS.append(name)
 
 
 def within(a, b, pct):
@@ -38,19 +28,12 @@ def to_bytes(text):
 
 
 def main():
-    tmp = os.path.realpath(tempfile.mkdtemp(prefix="ramster-check-"))
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
+    tmp = temp_dir("ramster-check-")
+    port = free_port()
     argv = [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"]
     child = subprocess.Popen(argv, cwd=tmp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        for _ in range(50):
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", port)) == 0:
-                    break
-            time.sleep(0.1)
+        wait_port(port, True)
 
         t0 = time.time()
         run = subprocess.run([BIN, "snapshot", "--json"], capture_output=True, text=True)
@@ -142,18 +125,10 @@ def main():
     finally:
         child.terminate()
         child.wait()
-        os.rmdir(tmp)
 
-    spawns = []
-    for base, _, files in os.walk(os.path.join(ROOT, "src")):
-        for name in files:
-            if name.endswith(".rs") and "Command::new" in open(os.path.join(base, name)).read():
-                spawns.append(os.path.relpath(os.path.join(base, name), ROOT))
+    spawns = [rel for rel, text in src_texts() if rel.endswith(".rs") and "Command::new" in text]
     check("no subprocess in src", not spawns, ", ".join(spawns) or "none")
-
-    print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
-    sys.exit(1 if FAILS else 0)
 
 
 if __name__ == "__main__":
-    main()
+    run_checks(main)

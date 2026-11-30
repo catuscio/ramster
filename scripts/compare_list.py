@@ -10,27 +10,14 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "release", "ramster")
+from _common import check, neutral_env, ramster, run_checks
+
 REFERENCE = os.path.expanduser("~/.claude/skills/ram-cleanup/scripts/ram.py")
 KIND_ORDER = ["agent_session", "dev_server", "daemon", "other", "app", "system"]
 MB = 1 << 20
-FAILS = []
-# Rules that match nothing, so the comparison does not depend on the user's config.
-NEUTRAL = tempfile.NamedTemporaryFile("w", suffix=".toml", prefix="ramster-compare-", delete=False)
-NEUTRAL.write("daemon_max_cpu_pct = 0.0\ndev_server_min_age_hours = 1000000\nagent_idle_days = 1000000\n"
-              "messenger_min_gb = 1000000.0\nmessengers = []\nkeep = []\nclean = []\n")
-NEUTRAL.close()
-ENV = dict(os.environ, RAMSTER_CONFIG=NEUTRAL.name)
-
-
-def check(name, ok, detail):
-    print("%s  %-36s %s" % ("PASS" if ok else "FAIL", name, detail))
-    if not ok:
-        FAILS.append(name)
+ENV = neutral_env()
 
 
 def close(ours_bytes, ref_mb):
@@ -76,7 +63,7 @@ def norm(value):
 def sample():
     ref = subprocess.Popen([sys.executable, REFERENCE, "report"], stdout=subprocess.PIPE, text=True)
     t0 = time.time()
-    run = subprocess.run([BIN, "list", "--json"], capture_output=True, text=True, env=ENV)
+    run = ramster("list", "--json", env=ENV)
     elapsed = time.time() - t0
     return run, elapsed, ref.communicate()[0]
 
@@ -97,7 +84,7 @@ def off_units(inv, ref_text):
 
 
 def main():
-    subprocess.run([BIN, "list", "--json"], capture_output=True, env=ENV)  # first launch is slow
+    ramster("list", "--json", env=ENV)  # first launch is slow
     run, elapsed, ref_text = sample()
 
     check("exit code", run.returncode == 0, "exit %d %s" % (run.returncode, run.stderr.strip()[:80]))
@@ -167,13 +154,9 @@ def main():
         check("leak per day", leak is not None and abs(leak["bytes_per_day"] - leak["bytes"] / days) < MB,
               "%s MB/day" % (leak and leak["bytes_per_day"] // MB))
 
-    text = subprocess.run([BIN, "list"], capture_output=True, text=True, env=ENV).stdout
+    text = ramster("list", env=ENV).stdout
     check("text header", text.startswith("RAM "), text.splitlines()[0][:70] if text else "empty")
-
-    os.remove(NEUTRAL.name)
-    print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
-    sys.exit(1 if FAILS else 0)
 
 
 if __name__ == "__main__":
-    main()
+    run_checks(main)
