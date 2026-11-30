@@ -74,7 +74,7 @@ The confirmation marks each row `rule` or `hand`, so you can see which rows a ru
 
 | Tab | Holds | Actions |
 |---|---|---|
-| Sessions | Claude Code and Codex sessions, each with its child processes | keep, close |
+| Sessions | Claude Code and Codex sessions, each with its child processes | keep, hibernate, close |
 | Dev | Dev servers (anything that listens on a port), Gradle and Kotlin daemons, other dev processes | keep, kill |
 | Apps | Apps, each with its helper processes | keep, restart, quit |
 | System | Everything else that you own | none |
@@ -82,7 +82,7 @@ The confirmation marks each row `rule` or `hand`, so you can see which rows a ru
 - **kill** sends SIGTERM to the whole process tree, root first, then waits. `--force` sends SIGKILL to what remains.
 - **quit** asks the app to quit the way the Dock does, so the app can save. RAMster never signals an app, even with `--force`.
 - **restart** quits the app, then opens it again in the background.
-- **close** ends the session's process tree. You can resume the session later with `claude --resume <session id>`.
+- **hibernate** and **close** act on the terminal tab when the session runs in [cmux](https://cmux.com). See [Agent sessions and cmux](#agent-sessions-and-cmux).
 
 RAMster refuses to act on the session it runs in, on system apps such as Finder, Dock, and loginwindow, and on anything that another user owns.
 
@@ -94,9 +94,8 @@ A rule preselects an action. You still confirm it.
 |---|---|---|
 | Kill a Gradle or Kotlin daemon that uses less CPU than this | 1% | `daemon_max_cpu_pct` |
 | Kill a dev server that has no terminal and is at least this old | 24 hours | `dev_server_min_age_hours` |
+| Hibernate an agent session that has been idle this long | 3 days | `agent_idle_days` |
 | Restart a messenger app that holds at least this much | 1 GB | `messenger_min_gb`, `messengers` |
-
-The file also holds `agent_idle_days`. That setting is for session hibernation, which is not in this release.
 
 The settings live in `~/.config/ramster/config.toml`. RAMster creates the file the first time you press `K` or `C`. A missing file means the defaults.
 
@@ -133,7 +132,7 @@ An id comes from `ramster list`. `tree:<pid>@<start>` names a process tree by it
 | 1 | A request was refused, or a process survived |
 | 2 | Usage error or unreadable config. Nothing ran |
 
-With `--json`, each result has an `outcome` (`done`, `kept`, `survived`, `refused`, or `would_run` in a dry run) and, for a refusal, a `reason`:
+With `--json`, each result has an `outcome` (`done`, `kept`, `survived`, `refused`, `declined` when cmux says no, or `would_run` in a dry run) and, for a refusal, a `reason`:
 
 | Reason | Meaning |
 |---|---|
@@ -162,23 +161,54 @@ Some macOS 26 versions leak about 1 KiB of wired kernel memory each time a scrip
 
 RAMster shows the size of that zone and its growth per day when the zone holds 1 GiB or more. No process owns that memory, so no clean-up releases it. When the number is large, restart.
 
-## Agent sessions
+## Restart and restore
+
+> This part is experimental. The dry runs are checked. The real restart and the restore after it have not been proven on enough machines yet. Read the dry run before the first real use.
+
+```sh
+ramster reboot --dry-run     # print everything that would happen, change nothing
+ramster reboot               # choose in the TUI, then restart
+ramster reboot --yes         # use what the rules chose, for scripts and agents
+```
+
+`ramster reboot` cleans what you chose, records what is running, shows a 10-second countdown that you can cancel, and asks macOS to restart. After you log in, `ramster restore` runs once on its own.
+
+| What | How it comes back |
+|---|---|
+| cmux windows, splits, tabs, and agent sessions | cmux restores them itself |
+| Apps that were running | RAMster opens them again |
+| Dev servers | RAMster starts each one in its own cmux tab |
+| A session that cmux does not resume | The report gives the command to paste |
+| A turn or a background task that was in progress | It does not come back |
+| Anything you chose to clean | RAMster does not bring it back |
+
+RAMster writes what came back, and what did not, to `~/.local/state/ramster/restore-report.txt`. If an app blocks the restart, `ramster reboot` cancels the restore and tells you which apps are still running.
+
+`ramster reboot` stops if another agent session is busy. `--force` skips that check.
+
+The restore step runs from a launch agent at `~/Library/LaunchAgents/ramster.restore.plist`. RAMster writes that file before the restart and removes it after the restore.
+
+One limit is known. cmux can be set to accept commands only from processes that started inside it. With that setting the restore step cannot start dev servers, because it runs outside cmux. The report then lists the commands to paste. Apps still reopen, and cmux still restores its own tabs.
+
+## Agent sessions and cmux
 
 RAMster reads a session's title, its state, and the time of its last message from the files that Claude Code keeps under `~/.claude`.
 
-## Coming next
+When a session runs in cmux, RAMster acts on its tab:
 
-- Hibernate an idle agent session in [cmux](https://cmux.com): stop the agent, keep the tab, and resume when you open the tab.
-- `ramster reboot` and `ramster restore`: clean up, restart the Mac, and bring back what was not cleaned.
+- **hibernate** asks cmux to stop the agent and keep the tab. cmux resumes the session when you open the tab again. cmux declines when the agent is on screen, busy, or has background work, and RAMster reports what cmux said.
+- **close** closes the tab.
+
+Outside cmux, **close** ends the session's process tree and **hibernate** is not offered. You can resume a closed session with `claude --resume <session id>`.
 
 ## What RAMster will not do
 
 - It does not use `sudo`, and it has no network code.
-- It starts no other process, not even to read the system.
-- It does not end anything that you did not confirm.
+- It does not start helper processes to read the system. The one exception is the `cmux` command, which RAMster runs to act on cmux tabs.
+- It does not end anything that you did not confirm, except with `ramster reboot --yes`, which uses the rules.
 - It does not signal an app, the session it runs in, a system app, or another user's process.
 
-The compiler enforces two of these. `unsafe` code is denied outside `src/sys`, and clippy rejects `std::process::Command` everywhere.
+The compiler enforces two of these. `unsafe` code is denied outside `src/sys`, and clippy rejects `std::process::Command` outside the cmux module.
 
 ## Files
 
@@ -186,6 +216,7 @@ The compiler enforces two of these. `unsafe` code is denied outside `src/sys`, a
 |---|---|
 | `~/.config/ramster/config.toml` | Thresholds and the keep and clean lists. `RAMSTER_CONFIG` overrides the path |
 | `~/.local/state/ramster/history.jsonl` | One measured sample per line. `RAMSTER_STATE_DIR` overrides the directory |
+| `~/.local/state/ramster/restore.json`, `restore-report.txt`, `restore.log` | Written by `ramster reboot` and `ramster restore` |
 
 ## Build and check
 

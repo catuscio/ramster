@@ -56,7 +56,7 @@ cargo install --git https://github.com/catuscio/ramster
 
 | 탭 | 내용 | 동작 |
 |---|---|---|
-| Sessions | Claude Code와 Codex 세션. 자식 프로세스 포함 | 유지, 닫기 |
+| Sessions | Claude Code와 Codex 세션. 자식 프로세스 포함 | 유지, 휴면, 닫기 |
 | Dev | 개발 서버(포트를 열고 있는 것), Gradle·Kotlin 데몬, 그 밖의 개발 프로세스 | 유지, 종료 |
 | Apps | 앱. 헬퍼 프로세스 포함 | 유지, 재시작, 종료 |
 | System | 그 밖에 내 소유인 것 | 없음 |
@@ -64,7 +64,7 @@ cargo install --git https://github.com/catuscio/ramster
 - **kill**은 프로세스 트리 전체에 뿌리부터 SIGTERM을 보내고 기다립니다. `--force`를 주면 남은 것에 SIGKILL을 보냅니다.
 - **quit**은 Dock의 종료와 같은 방식으로 앱에 종료를 요청합니다. 앱이 저장할 기회를 갖습니다. `--force`를 줘도 앱에는 신호를 보내지 않습니다.
 - **restart**는 앱을 종료한 뒤 뒤에서 다시 엽니다.
-- **close**는 세션의 프로세스 트리를 종료합니다. 나중에 `claude --resume <세션 id>`로 이어 갈 수 있습니다.
+- **hibernate**와 **close**는 세션이 [cmux](https://cmux.com)에서 돌 때 터미널 탭에 작용합니다. 아래 [에이전트 세션과 cmux](#에이전트-세션과-cmux)를 보세요.
 
 RAMster가 실행 중인 세션, Finder·Dock·loginwindow 같은 시스템 앱, 다른 사용자의 프로세스에는 작용하지 않습니다.
 
@@ -76,9 +76,8 @@ RAMster가 실행 중인 세션, Finder·Dock·loginwindow 같은 시스템 앱,
 |---|---|---|
 | CPU 사용이 이보다 낮은 Gradle·Kotlin 데몬을 종료 | 1% | `daemon_max_cpu_pct` |
 | 터미널 없이 이만큼 오래 뜬 개발 서버를 종료 | 24시간 | `dev_server_min_age_hours` |
+| 이만큼 유휴인 에이전트 세션을 휴면 | 3일 | `agent_idle_days` |
 | 이만큼 이상 쥔 메신저 앱을 재시작 | 1GB | `messenger_min_gb`, `messengers` |
-
-파일에는 `agent_idle_days`도 있습니다. 세션 휴면을 위한 설정이고, 이번 릴리스에는 휴면이 들어 있지 않습니다.
 
 설정은 `~/.config/ramster/config.toml`에 있습니다. `K`나 `C`를 처음 누를 때 파일이 생깁니다. 파일이 없으면 기본값을 씁니다.
 
@@ -115,7 +114,7 @@ id는 `ramster list`에서 나옵니다. `tree:<pid>@<start>`는 뿌리 프로�
 | 1 | 거부된 요청이 있거나 살아남은 프로세스가 있음 |
 | 2 | 사용법 오류, 또는 설정을 읽을 수 없음. 아무것도 실행하지 않음 |
 
-`--json`을 주면 결과마다 `outcome`(`done`, `kept`, `survived`, `refused`, 모의 실행에서는 `would_run`)이 있고, 거부일 때는 `reason`이 붙습니다.
+`--json`을 주면 결과마다 `outcome`(`done`, `kept`, `survived`, `refused`, cmux가 거절하면 `declined`, 모의 실행에서는 `would_run`)이 있고, 거부일 때는 `reason`이 붙습니다.
 
 | reason | 뜻 |
 |---|---|
@@ -144,23 +143,54 @@ TUI는 메뉴 막대 모니터가 보여 주는 사용률(%)이 아니라 **메�
 
 RAMster는 그 영역이 1GiB 이상일 때 크기와 하루 증가량을 보여 줍니다. 이 메모리는 어떤 프로세스의 것도 아니어서 정리로는 풀리지 않습니다. 숫자가 크면 재시작해야 합니다.
 
-## 에이전트 세션
+## 재시작과 복원
+
+> 이 부분은 실험 단계입니다. 모의 실행은 검증했습니다. 실제 재시작과 그 뒤의 복원은 아직 충분히 검증되지 않았습니다. 처음 쓰기 전에 모의 실행 결과를 읽어 보세요.
+
+```sh
+ramster reboot --dry-run     # 일어날 일을 전부 출력만 하고 아무것도 바꾸지 않음
+ramster reboot               # TUI에서 고른 뒤 재시작
+ramster reboot --yes         # 규칙이 고른 대로 진행. 스크립트와 에이전트용
+```
+
+`ramster reboot`는 고른 것을 정리하고, 실행 중인 것을 기록하고, 취소할 수 있는 10초 카운트다운을 보여 준 뒤 macOS에 재시작을 요청합니다. 로그인하면 `ramster restore`가 한 번 저절로 실행됩니다.
+
+| 대상 | 돌아오는 방식 |
+|---|---|
+| cmux 창, 분할, 탭, 에이전트 세션 | cmux가 스스로 복원 |
+| 실행 중이던 앱 | RAMster가 다시 엶 |
+| 개발 서버 | RAMster가 서버마다 cmux 탭을 만들어 실행 |
+| cmux가 이어 주지 않는 세션 | 보고서에 붙여 넣을 명령을 적어 줌 |
+| 진행 중이던 턴, 백그라운드 작업 | 돌아오지 않음 |
+| 정리하기로 고른 것 | 다시 띄우지 않음 |
+
+무엇이 돌아왔고 무엇이 돌아오지 않았는지는 `~/.local/state/ramster/restore-report.txt`에 적힙니다. 앱이 재시작을 막으면 `ramster reboot`는 복원 예약을 취소하고 아직 실행 중인 앱을 알려 줍니다.
+
+다른 에이전트 세션이 작업 중이면 `ramster reboot`는 멈춥니다. `--force`를 주면 이 확인을 건너뜁니다.
+
+복원은 `~/Library/LaunchAgents/ramster.restore.plist`의 launch agent가 실행합니다. RAMster는 재시작 전에 이 파일을 쓰고, 복원이 끝나면 지웁니다.
+
+알려진 한계가 하나 있습니다. cmux는 자기 안에서 시작된 프로세스의 명령만 받도록 설정할 수 있습니다. 그 설정에서는 복원이 cmux 밖에서 실행되므로 개발 서버를 다시 띄우지 못합니다. 이때는 보고서에 붙여 넣을 명령이 적힙니다. 앱은 그대로 다시 열리고, cmux의 탭도 cmux가 스스로 복원합니다.
+
+## 에이전트 세션과 cmux
 
 세션의 제목, 상태, 마지막 메시지 시각은 Claude Code가 `~/.claude` 아래에 남기는 파일에서 읽습니다.
 
-## 다음에 들어갈 것
+세션이 cmux에서 돌면 RAMster는 그 탭에 작용합니다.
 
-- [cmux](https://cmux.com)에서 유휴 에이전트 세션 휴면: 에이전트를 멈추고 탭은 남겨 두었다가, 탭을 열면 이어 갑니다.
-- `ramster reboot`와 `ramster restore`: 정리하고, 맥을 재시작하고, 정리하지 않은 것을 다시 띄웁니다.
+- **hibernate**는 cmux에 에이전트를 멈추고 탭은 남겨 두라고 요청합니다. 탭을 다시 열면 cmux가 세션을 이어 줍니다. 에이전트가 화면에 보이거나, 작업 중이거나, 백그라운드 작업이 있으면 cmux가 거절하고, RAMster는 cmux가 한 말을 그대로 보고합니다.
+- **close**는 탭을 닫습니다.
+
+cmux 밖에서는 **close**가 세션의 프로세스 트리를 종료하고, **hibernate**는 제공되지 않습니다. 닫은 세션은 `claude --resume <세션 id>`로 이어 갈 수 있습니다.
 
 ## RAMster가 하지 않는 것
 
 - `sudo`를 쓰지 않고, 네트워크 코드가 없습니다.
-- 다른 프로세스를 띄우지 않습니다. 시스템을 읽을 때도 마찬가지입니다.
-- 확인하지 않은 것은 종료하지 않습니다.
+- 시스템을 읽으려고 다른 프로세스를 띄우지 않습니다. 예외는 하나입니다. cmux 탭에 작용할 때 `cmux` 명령을 실행합니다.
+- 확인하지 않은 것은 종료하지 않습니다. 규칙대로 진행하는 `ramster reboot --yes`만 예외입니다.
 - 앱, 자신이 실행 중인 세션, 시스템 앱, 다른 사용자의 프로세스에는 신호를 보내지 않습니다.
 
-이 중 둘은 컴파일러가 지킵니다. `src/sys` 밖의 `unsafe` 코드는 빌드가 거부하고, `std::process::Command`는 어디에 쓰든 clippy가 거부합니다.
+이 중 둘은 컴파일러가 지킵니다. `src/sys` 밖의 `unsafe` 코드는 빌드가 거부하고, cmux 모듈 밖의 `std::process::Command`는 clippy가 거부합니다.
 
 ## 파일
 
@@ -168,6 +198,7 @@ RAMster는 그 영역이 1GiB 이상일 때 크기와 하루 증가량을 보여
 |---|---|
 | `~/.config/ramster/config.toml` | 기준값, 항상 유지·항상 정리 목록. `RAMSTER_CONFIG`로 경로 변경 |
 | `~/.local/state/ramster/history.jsonl` | 줄마다 측정 표본 하나. `RAMSTER_STATE_DIR`로 폴더 변경 |
+| `~/.local/state/ramster/restore.json`, `restore-report.txt`, `restore.log` | `ramster reboot`와 `ramster restore`가 씀 |
 
 ## 빌드와 검증
 
