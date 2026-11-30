@@ -9,20 +9,18 @@ The TUI runs every chosen row when `y` is pressed, including rows the rules
 preselected. So every run here uses a config whose rules match nothing, and
 the script refuses to open the TUI if anything is preselected anyway.
 """
-import fcntl
 import json
 import os
-import pty
 import re
-import select
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 import uuid
+
+import _pty
+from _pty import LEAVE_ALT_SCREEN, after_tui
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target", "release", "ramster")
@@ -40,8 +38,6 @@ CONFIG_DIR = tempfile.mkdtemp(prefix="ramster-check-tui-")
 with open(os.path.join(CONFIG_DIR, "config.toml"), "w") as fh:
     fh.write(NEUTRAL)
 ENV = dict(os.environ, TERM="xterm-256color", RAMSTER_CONFIG=os.path.join(CONFIG_DIR, "config.toml"))
-ANSI = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-B]|\x1b[=>78]")
-LEAVE_ALT_SCREEN = b"\x1b[?1049l"
 
 
 def check(name, ok, detail=""):
@@ -83,57 +79,8 @@ def listed(pid):
     return False
 
 
-def drive(keys, rows=45, cols=150, limit=30):
-    """Run the TUI in a pty, send `keys` (bytes, pause) in order, return (exit code, output)."""
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.execve(BIN, [BIN], ENV)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    out = b""
-    deadline = time.time() + limit
-
-    def pump(seconds, until=None):
-        nonlocal out
-        end = time.time() + seconds
-        while time.time() < min(end, deadline):
-            ready, _, _ = select.select([fd], [], [], 0.1)
-            if ready:
-                try:
-                    chunk = os.read(fd, 65536)
-                except OSError:
-                    return False
-                if not chunk:
-                    return False
-                out += chunk
-                if until and until in out:
-                    return True
-        return True
-
-    pump(6, until=b"RAM")
-    pump(0.6)
-    for data, pause in keys:
-        try:
-            os.write(fd, data)
-        except OSError:
-            break  # the TUI already exited and closed the terminal
-        pump(pause)
-    while pump(0.5):
-        if time.time() >= deadline:
-            break
-    for _ in range(30):
-        done, status = os.waitpid(pid, os.WNOHANG)
-        if done:
-            return os.waitstatus_to_exitcode(status), out
-        time.sleep(0.1)
-    os.kill(pid, signal.SIGKILL)
-    os.waitpid(pid, 0)
-    return None, out
-
-
-def after_tui(out):
-    cut = out.rfind(LEAVE_ALT_SCREEN)
-    tail = out[cut + len(LEAVE_ALT_SCREEN):] if cut >= 0 else b""
-    return ANSI.sub(b"", tail).decode("utf-8", "replace")
+def drive(keys):
+    return _pty.drive(BIN, ENV, keys)
 
 
 def main():

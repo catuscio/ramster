@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,6 +19,12 @@ REFERENCE = os.path.expanduser("~/.claude/skills/ram-cleanup/scripts/ram.py")
 KIND_ORDER = ["agent_session", "dev_server", "daemon", "other", "app", "system"]
 MB = 1 << 20
 FAILS = []
+# Rules that match nothing, so the comparison does not depend on the user's config.
+NEUTRAL = tempfile.NamedTemporaryFile("w", suffix=".toml", prefix="ramster-compare-", delete=False)
+NEUTRAL.write("daemon_max_cpu_pct = 0.0\ndev_server_min_age_hours = 1000000\nagent_idle_days = 1000000\n"
+              "messenger_min_gb = 1000000.0\nmessengers = []\nkeep = []\nclean = []\n")
+NEUTRAL.close()
+ENV = dict(os.environ, RAMSTER_CONFIG=NEUTRAL.name)
 
 
 def check(name, ok, detail):
@@ -69,7 +76,7 @@ def norm(value):
 def sample():
     ref = subprocess.Popen([sys.executable, REFERENCE, "report"], stdout=subprocess.PIPE, text=True)
     t0 = time.time()
-    run = subprocess.run([BIN, "list", "--json"], capture_output=True, text=True)
+    run = subprocess.run([BIN, "list", "--json"], capture_output=True, text=True, env=ENV)
     elapsed = time.time() - t0
     return run, elapsed, ref.communicate()[0]
 
@@ -90,7 +97,7 @@ def off_units(inv, ref_text):
 
 
 def main():
-    subprocess.run([BIN, "list", "--json"], capture_output=True)  # first launch is slow
+    subprocess.run([BIN, "list", "--json"], capture_output=True, env=ENV)  # first launch is slow
     run, elapsed, ref_text = sample()
 
     check("exit code", run.returncode == 0, "exit %d %s" % (run.returncode, run.stderr.strip()[:80]))
@@ -126,7 +133,7 @@ def main():
     check("system items are protected",
           all(norm(i.get("protected")) in ("notours", "currentsession") for i in items if i["kind"] == "system"),
           "%d system items" % sum(i["kind"] == "system" for i in items))
-    check("nothing preselected yet", all(i["preselected"] == "keep" for i in items), "")
+    check("neutral rules preselect nothing", all(i["preselected"] == "keep" for i in items), "")
 
     ours_apps = {i["title"]: i["footprint"] for i in items if i["kind"] == "app"}
     top = sorted(apps.items(), key=lambda kv: -kv[1])[:10]
@@ -160,9 +167,10 @@ def main():
         check("leak per day", leak is not None and abs(leak["bytes_per_day"] - leak["bytes"] / days) < MB,
               "%s MB/day" % (leak and leak["bytes_per_day"] // MB))
 
-    text = subprocess.run([BIN, "list"], capture_output=True, text=True).stdout
+    text = subprocess.run([BIN, "list"], capture_output=True, text=True, env=ENV).stdout
     check("text header", text.startswith("RAM "), text.splitlines()[0][:70] if text else "empty")
 
+    os.remove(NEUTRAL.name)
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
     sys.exit(1 if FAILS else 0)
 
