@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::act::Outcome;
-use crate::model::{Action, Bytes, Inventory, ItemId, Kind, Pid};
+use crate::model::{Action, Bytes, Inventory, Item, ItemId, Kind, Pid};
 
 /// `RAM 23.0/24GB  wired 16.6  leak 12.1GB (+235MB/day)`, the leak part only
 /// when there is one.
@@ -34,6 +34,18 @@ pub fn section(kind: Kind) -> &'static str {
         Kind::Other => "Other dev processes",
         Kind::App => "Apps",
         Kind::System => "System (info only)",
+    }
+}
+
+/// An agent session's status with how long it has been idle: `busy`,
+/// `idle 5h`, or `? 6d` when the status is unknown. The time is left out
+/// when it is unknown too.
+pub fn session(item: &Item) -> String {
+    let agent = item.agent.as_ref();
+    let status = agent.and_then(|a| a.status.as_deref()).unwrap_or("?");
+    match item.idle_secs {
+        Some(secs) if status != "busy" => format!("{status} {}", dur(secs)),
+        _ => status.to_owned(),
     }
 }
 

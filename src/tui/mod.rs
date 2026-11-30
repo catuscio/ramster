@@ -4,12 +4,12 @@
 mod fixture;
 mod state;
 mod tab;
-mod title;
 mod view;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -17,9 +17,10 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event as Input, KeyEventKind};
 
 use crate::act::{self, Decision, Outcome, Request};
-use crate::model::{Bytes, Host, Inventory, Pid, ProcKey, Snapshot};
+use crate::model::{Bytes, Host, Pid, ProcKey, Snapshot};
+use crate::rules::Rules;
 use crate::show::{self, size};
-use crate::{agents, inventory, sys};
+use crate::{agents, cli, config, inventory, sys};
 
 use state::{Effect, Event, State, update};
 
@@ -27,9 +28,10 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// How long a run waits for SIGTERM to end its targets: `apply`'s default.
 const WAIT: Duration = Duration::from_secs(10);
 
-pub fn run() -> ExitCode {
+/// `rules` are what `path` holds now; `K` and `C` write changes to them back there.
+pub fn run(rules: Rules, path: PathBuf) -> ExitCode {
     let picked = match Screen::open() {
-        Ok(mut screen) => pick(&mut screen.0),
+        Ok(mut screen) => pick(&mut screen.0, rules, &path),
         Err(e) => Err(e),
     };
     match picked {
@@ -65,9 +67,13 @@ impl Drop for Screen {
 }
 
 /// Shows the list until the person quits (`None`) or confirms requests.
-fn pick(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<Request>>> {
-    let (snapshot, inventory) = listing();
-    let mut state = State::new(snapshot, inventory, terminal.size()?.height);
+fn pick(
+    terminal: &mut DefaultTerminal,
+    rules: Rules,
+    path: &Path,
+) -> io::Result<Option<Vec<Request>>> {
+    let (snapshot, inventory) = cli::measure();
+    let mut state = State::new(snapshot, inventory, rules, terminal.size()?.height);
     let mut due = Instant::now() + REFRESH;
     loop {
         terminal.draw(|frame| view::view(&state, frame))?;
@@ -79,13 +85,23 @@ fn pick(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<Request>>> {
             }
         } else {
             due = Instant::now() + REFRESH;
-            refresh()
+            refresh(&state.snapshot)
         };
         match update(&mut state, event) {
             Effect::None => {}
             Effect::Refresh => {
                 due = Instant::now() + REFRESH;
-                update(&mut state, refresh());
+                let event = refresh(&state.snapshot);
+                update(&mut state, event);
+            }
+            Effect::Pin(key, pin) => {
+                let saved = config::load(path).and_then(|mut rules| {
+                    rules.set_pin(key, pin);
+                    config::save(path, &rules)
+                });
+                if let Err(e) = saved {
+                    update(&mut state, Event::Failed(e.to_string()));
+                }
             }
             Effect::Quit => return Ok(None),
             Effect::Run(requests) => return Ok(Some(requests)),
@@ -93,14 +109,10 @@ fn pick(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<Request>>> {
     }
 }
 
-fn listing() -> (Snapshot, Inventory) {
+/// A new listing, with CPU measured since `prev`.
+fn refresh(prev: &Snapshot) -> Event {
     let snapshot = sys::snapshot();
-    let inventory = inventory::build(&snapshot, None, &agents::read(&snapshot));
-    (snapshot, inventory)
-}
-
-fn refresh() -> Event {
-    let (snapshot, inventory) = listing();
+    let inventory = inventory::build(&snapshot, Some(prev), &agents::read(&snapshot));
     Event::Refresh(snapshot, inventory)
 }
 

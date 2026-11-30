@@ -1,14 +1,15 @@
 //! A synthetic machine for the TUI tests, grouped by the real `inventory::build`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::inventory;
 use crate::model::{
-    Action, AgentMeta, Bytes, Host, Inventory, ItemId, OwnProc, Pid, Proc, ProcKey, Snapshot,
+    AgentMeta, Bytes, Host, Inventory, ItemId, ItemKey, OwnProc, Pid, Proc, ProcKey, Snapshot,
     StartTime,
 };
+use crate::rules::{Pin, Rules};
 
 use super::state::{CHROME, Event, State};
 
@@ -245,10 +246,33 @@ pub fn listing(procs: Vec<Proc>) -> (Snapshot, Inventory) {
     (snapshot, inventory)
 }
 
-/// The machine on a terminal `rows` lines tall.
+/// Rules no threshold of which matches anything, with these pins.
+pub fn rules(pins: &[(&ItemKey, Pin)]) -> Rules {
+    Rules {
+        daemon_max_cpu_pct: 0.0,
+        dev_server_min_age_hours: u32::MAX,
+        agent_idle_days: u32::MAX,
+        messenger_min_gb: f64::INFINITY,
+        messengers: Vec::new(),
+        pins: pins
+            .iter()
+            .map(|&(key, pin)| (key.clone(), pin))
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+/// The key `inventory` gives the dev server 200.
+pub fn server_key() -> ItemKey {
+    ItemKey::Dev {
+        folder: "~/web".into(),
+        command: "server.js".into(),
+    }
+}
+
+/// The machine on a terminal `rows` lines tall, under `rules(&[])`.
 pub fn state(rows: u16) -> State {
     let (snapshot, inventory) = listing(procs());
-    State::new(snapshot, inventory, rows)
+    State::new(snapshot, inventory, rules(&[]), rows)
 }
 
 pub fn tall() -> State {
@@ -261,13 +285,4 @@ pub fn key(code: KeyCode) -> Event {
 
 pub fn chars(text: &str) -> Vec<Event> {
     text.chars().map(|c| key(KeyCode::Char(c))).collect()
-}
-
-pub fn preselect(inventory: &mut Inventory, id: &ItemId, action: Action) {
-    inventory
-        .items
-        .iter_mut()
-        .find(|i| &i.id == id)
-        .unwrap()
-        .preselected = action;
 }

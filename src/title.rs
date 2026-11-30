@@ -1,3 +1,7 @@
+//! What a person knows a dev process by. The TUI shows it as the row's
+//! title, and `inventory` puts its command part in the item's key, so the
+//! name on screen and the identity the rules match on are the same text.
+
 use std::borrow::Cow;
 use std::iter;
 use std::path::Path;
@@ -51,7 +55,7 @@ pub fn title<'a>(item: &'a Item, snapshot: &Snapshot) -> Cow<'a, str> {
 /// folder is left out when it is `/` or home, or when the command already
 /// names it.
 pub fn dev_title(cwd: Option<&Path>, home: &Path, args: &[String]) -> String {
-    let command = command(args).join(" ");
+    let command = dev_command(args);
     let folder = cwd
         .filter(|&dir| dir != home)
         .and_then(Path::file_name)
@@ -61,6 +65,12 @@ pub fn dev_title(cwd: Option<&Path>, home: &Path, args: &[String]) -> String {
         Some(folder) => format!("{folder}  {command}"),
         None => command,
     }
+}
+
+/// The program and the arguments that say what it runs: `dev_title` without
+/// its folder.
+pub fn dev_command(args: &[String]) -> String {
+    command(args).join(" ")
 }
 
 /// An interpreter gives way to the script, module or jar it runs, and its own

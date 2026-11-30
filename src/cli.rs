@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,29 +9,144 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::act::{self, Outcome, Request};
-use crate::model::{Action, Bytes, Inventory, Item, ItemId, Kind, Protected};
+use crate::config::{self, Config};
+use crate::model::{Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Protected, Snapshot};
+use crate::rules::{self, Pin, Rules};
 use crate::show::{self, dur, section, size};
 use crate::{agents, inventory, sys};
 
-/// The two snapshots `list` compares, so CPU is a rate over this window.
+/// The two snapshots `measure` compares, so CPU is a rate over this window.
 const CPU_WINDOW: Duration = Duration::from_millis(250);
 const SYSTEM_ROWS: usize = 8;
 const TITLE_CHARS: usize = 100;
 const DEFAULT_WAIT: Duration = Duration::from_secs(10);
 pub const APPLY_USAGE: &str =
     "ramster apply [--dry-run] [--force] [--wait <secs>] [--json] <id>=<action> ...";
+pub const RULE_USAGE: &str =
+    "ramster rule keep|clean|forget <key> ...\n       ramster rule list [--json]";
 
-pub fn list(json: bool) -> ExitCode {
+pub fn list(json: bool, rules: &Rules) -> ExitCode {
+    let (_, mut inventory) = measure();
+    rules::preselect(&mut inventory.items, rules);
+    if json {
+        print_json(&inventory)
+    } else {
+        emit(|out| out.write_all(render(&inventory).as_bytes()))
+    }
+}
+
+/// A snapshot and its inventory, with CPU measured against a snapshot taken
+/// `CPU_WINDOW` earlier. Nothing is preselected yet.
+pub fn measure() -> (Snapshot, Inventory) {
     let started = Instant::now();
     let prev = sys::snapshot();
     let agents = agents::read(&prev);
     thread::sleep(CPU_WINDOW.saturating_sub(started.elapsed()));
     let now = sys::snapshot();
     let inventory = inventory::build(&now, Some(&prev), &agents);
-    if json {
-        print_json(&inventory)
-    } else {
-        emit(|out| out.write_all(render(&inventory).as_bytes()))
+    (now, inventory)
+}
+
+/// `ramster rule`: puts keys on the keep or clean list, takes them off both,
+/// or prints the rules in effect. Exits 2 without writing on a bad argument
+/// or a rules file it cannot read, and 1 when it cannot write the file.
+pub fn rule(args: &[&str], path: &Path) -> ExitCode {
+    let command = match RuleArgs::parse(args) {
+        Ok(command) => command,
+        Err(why) => {
+            eprintln!("ramster rule: {why}\n{}", rule_help(path));
+            return ExitCode::from(2);
+        }
+    };
+    let mut rules = match config::load(path) {
+        Ok(rules) => rules,
+        Err(e) => {
+            eprintln!("ramster: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let (pin, keys) = match command {
+        RuleArgs::List { json: true } => return print_json(&Config::from(&rules)),
+        RuleArgs::List { json: false } => {
+            let state = if path.exists() {
+                ""
+            } else {
+                ", not written yet"
+            };
+            let text = format!("# {}{state}\n{}", path.display(), config::render(&rules));
+            return emit(|out| out.write_all(text.as_bytes()));
+        }
+        RuleArgs::Pin { pin, keys } => (pin, keys),
+    };
+    let before = rules.clone();
+    let lines: Vec<String> = keys
+        .into_iter()
+        .map(|key| {
+            let was = rules.pin(&key);
+            let line = format!("{key}  {}", pinned(pin, was));
+            rules.set_pin(key, pin);
+            line
+        })
+        .collect();
+    // Unchanged rules leave the file, and any comments in it, as they are.
+    if rules != before
+        && let Err(e) = config::save(path, &rules)
+    {
+        eprintln!("ramster: {e}");
+        return ExitCode::FAILURE;
+    }
+    emit(|out| lines.iter().try_for_each(|line| writeln!(out, "{line}")))
+}
+
+/// What `rule` did to a key that was on `was` and is now on `now`.
+fn pinned(now: Option<Pin>, was: Option<Pin>) -> &'static str {
+    match (now, was) {
+        (Some(Pin::Keep), _) => "keep always",
+        (Some(Pin::Clean), _) => "clean always",
+        (None, Some(_)) => "forgotten",
+        (None, None) => "was on neither list",
+    }
+}
+
+fn rule_help(path: &Path) -> String {
+    format!(
+        "usage: {RULE_USAGE}\n\
+         keep and clean put each key on that list and off the other, whatever the\n\
+         thresholds say; forget takes it off both. A key is an item's \"key\" in\n\
+         `ramster list --json`: app:<name>, session:<id> or dev:<folder>::<command>.\n\
+         Changing the rules rewrites {} whole, and comments in it are lost.",
+        path.display()
+    )
+}
+
+#[derive(Debug, PartialEq)]
+enum RuleArgs {
+    List {
+        json: bool,
+    },
+    Pin {
+        pin: Option<Pin>,
+        keys: Vec<ItemKey>,
+    },
+}
+
+impl RuleArgs {
+    fn parse(args: &[&str]) -> Result<Self, String> {
+        let pin = match args {
+            ["list"] => return Ok(RuleArgs::List { json: false }),
+            ["list", "--json"] => return Ok(RuleArgs::List { json: true }),
+            ["keep", _, ..] => Some(Pin::Keep),
+            ["clean", _, ..] => Some(Pin::Clean),
+            ["forget", _, ..] => None,
+            _ => return Err("expected keep, clean or forget with keys, or list".into()),
+        };
+        let keys = args[1..]
+            .iter()
+            .map(|key| key.parse().map_err(|e| format!("{e}")));
+        Ok(RuleArgs::Pin {
+            pin,
+            keys: keys.collect::<Result<_, _>>()?,
+        })
     }
 }
 
@@ -192,38 +308,37 @@ fn render(inv: &Inventory) -> String {
     out
 }
 
-/// One line per item: footprint, id, what matters for its kind, title (app
-/// and system ids already carry it), and a marker on what runs this command.
+/// One line per item: footprint, the action the rules preselect when it is
+/// not keep, id, what matters for its kind, title (app and system ids
+/// already carry it), and a marker on what runs this command.
 pub fn row(item: &Item) -> String {
     let title = fit(&item.title, TITLE_CHARS);
     let detail = match item.kind {
-        Kind::AgentSession => format!(
-            "{:<5} idle {:>4}  {title}",
-            item.agent
-                .as_ref()
-                .and_then(|a| a.status.as_deref())
-                .unwrap_or("?"),
-            item.idle_secs.map_or_else(|| "?".to_owned(), dur),
-        ),
+        Kind::AgentSession => format!("{:<8}  {title}", show::session(item)),
         Kind::DevServer | Kind::Daemon | Kind::Other => {
             let ports: Vec<String> = item.ports.iter().map(|p| format!(":{p}")).collect();
             format!(
-                "{:<9} {:<8} age {:>4}  cpu {:>5.1}  {:<6}  {title}",
+                "{:<9} {:<8} age {:>4}  cpu {:>5}  {:<6}  {title}",
                 item.host.as_deref().unwrap_or("?"),
                 item.tty.as_deref().unwrap_or("-"),
                 dur(item.age_secs),
-                item.cpu_pct,
+                item.cpu_pct
+                    .map_or_else(|| "?".to_owned(), |cpu| format!("{cpu:.1}")),
                 ports.join(","),
             )
         }
         Kind::App | Kind::System => format!("{:>3} procs", item.members.len()),
+    };
+    let preselected = match item.preselected {
+        Action::Keep => String::new(),
+        action => format!("[{action}]"),
     };
     let current = match item.protected {
         Some(Protected::CurrentSession) => "  <- current session",
         _ => "",
     };
     format!(
-        "{:>6}  {:<22}  {detail}{current}",
+        "{:>6}  {preselected:<9}  {:<22}  {detail}{current}",
         size(item.footprint),
         item.id.to_string(),
     )
@@ -249,7 +364,58 @@ fn fit(text: &str, max: usize) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::ApplyArgs;
+    use crate::model::ItemKey;
+    use crate::rules::Pin;
+
+    use super::{ApplyArgs, RuleArgs};
+
+    #[test]
+    fn rule_takes_a_verb_and_keys_or_list() {
+        let dev = ItemKey::Dev {
+            folder: "~/web".into(),
+            command: "next dev --port 3000".into(),
+        };
+        assert_eq!(
+            RuleArgs::parse(&["keep", "app:Slack", "dev:~/web::next dev --port 3000"]),
+            Ok(RuleArgs::Pin {
+                pin: Some(Pin::Keep),
+                keys: vec![ItemKey::App("Slack".into()), dev.clone()],
+            })
+        );
+        assert_eq!(
+            RuleArgs::parse(&["clean", "session:abc"]),
+            Ok(RuleArgs::Pin {
+                pin: Some(Pin::Clean),
+                keys: vec![ItemKey::Session("abc".into())],
+            })
+        );
+        assert_eq!(
+            RuleArgs::parse(&["forget", "dev:~/web::next dev --port 3000"]),
+            Ok(RuleArgs::Pin {
+                pin: None,
+                keys: vec![dev],
+            })
+        );
+        assert_eq!(
+            RuleArgs::parse(&["list", "--json"]),
+            Ok(RuleArgs::List { json: true })
+        );
+        assert_eq!(
+            RuleArgs::parse(&["list"]),
+            Ok(RuleArgs::List { json: false })
+        );
+        for bad in [
+            &[][..],
+            &["keep"],
+            &["keep", "nonsense"],
+            &["clean", "app:Slack", "tree:12@345"],
+            &["forget", "--json"],
+            &["list", "app:Slack"],
+            &["pin", "app:Slack"],
+        ] {
+            assert!(RuleArgs::parse(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn reads_flags_anywhere_and_every_request() {

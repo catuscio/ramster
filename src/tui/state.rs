@@ -3,10 +3,11 @@ use std::collections::HashMap;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::act::{self, Decision, Refusal, Request};
-use crate::model::{Action, Bytes, Inventory, Item, ItemId, Kind, Snapshot};
+use crate::model::{Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Snapshot};
+use crate::rules::{self, Pin, Rules};
+use crate::title::title;
 
 use super::tab::Tab;
-use super::title::title;
 
 /// Rows under this footprint wait behind a `... N more` line.
 pub const SMALL: Bytes = Bytes(50 << 20);
@@ -18,10 +19,15 @@ pub const CHROME: u16 = 5;
 pub struct State {
     /// What `inventory` was built from; `plan` reads both.
     pub snapshot: Snapshot,
+    /// Preselected by `rules`.
     pub inventory: Inventory,
+    /// The rules file as this screen last changed it.
+    pub rules: Rules,
     /// One choice per item, always one of `offered(item)`, whichever tab
     /// shows the item.
-    pub choices: HashMap<ItemId, Action>,
+    pub choices: HashMap<ItemId, Choice>,
+    /// Shown on the status line until the next key.
+    pub notice: Option<String>,
     pub filter: String,
     pub mode: Mode,
     /// The tab on screen while no filter is active.
@@ -62,10 +68,30 @@ pub enum Mode {
     Confirm,
 }
 
+/// A row's action and who picked it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub action: Action,
+    pub by: By,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    /// The rules preselected it, and the person has not changed it since.
+    Rule,
+    /// The person picked it.
+    Hand,
+}
+
 pub enum Event {
     Key(KeyEvent),
+    /// A listing nothing has preselected yet.
     Refresh(Snapshot, Inventory),
-    Resize { rows: u16 },
+    Resize {
+        rows: u16,
+    },
+    /// An effect could not be carried out, and why.
+    Failed(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,6 +103,8 @@ pub enum Effect {
     Quit,
     /// Leave and run these through `act`.
     Run(Vec<Request>),
+    /// Put the key on the list `Pin` names in the rules file, or on neither.
+    Pin(ItemKey, Option<Pin>),
 }
 
 /// One line of the list.
@@ -97,6 +125,7 @@ pub enum Line<'a> {
 pub struct Pending<'a> {
     pub item: &'a Item,
     pub action: Action,
+    pub by: By,
     /// The number of processes it would signal and their summed footprint.
     pub result: Result<(usize, Bytes), Refusal>,
 }
@@ -116,14 +145,17 @@ pub fn offered(item: &Item) -> Vec<Action> {
     runs.collect()
 }
 
-/// `wanted` if the item can take it, else its preselected action, else keep.
-fn choose(item: &Item, wanted: Option<Action>) -> Action {
+/// `kept` while the item can take its action, else what the rules
+/// preselected for it.
+fn choose(item: &Item, kept: Option<Choice>) -> Choice {
     let offered = offered(item);
-    wanted
-        .into_iter()
-        .chain([item.preselected])
-        .find(|a| offered.contains(a))
-        .unwrap_or(Action::Keep)
+    kept.filter(|c| offered.contains(&c.action))
+        .unwrap_or_else(|| Choice {
+            action: Some(item.preselected)
+                .filter(|a| offered.contains(a))
+                .unwrap_or(Action::Keep),
+            by: By::Rule,
+        })
 }
 
 fn selectable<'a>(line: &Line<'a>) -> Option<&'a ItemId> {
@@ -158,18 +190,26 @@ pub fn update(state: &mut State, event: Event) -> Effect {
             state.height = usize::from(rows.saturating_sub(CHROME));
             Effect::None
         }
+        Event::Failed(why) => {
+            state.notice = Some(why);
+            Effect::None
+        }
     };
     state.settle(&before);
     effect
 }
 
 impl State {
-    /// Starts on the first tab with a selectable row, Sessions when none has.
-    pub fn new(snapshot: Snapshot, inventory: Inventory, rows: u16) -> Self {
+    /// Preselects `inventory` by `rules` and starts every row there. Opens on
+    /// the first tab with a selectable row, Sessions when none has.
+    pub fn new(snapshot: Snapshot, mut inventory: Inventory, rules: Rules, rows: u16) -> Self {
+        rules::preselect(&mut inventory.items, &rules);
         let mut state = State {
             snapshot,
             inventory,
+            rules,
             choices: HashMap::new(),
+            notice: None,
             filter: String::new(),
             mode: Mode::Browse,
             tab: Tab::Sessions,
@@ -188,7 +228,12 @@ impl State {
     }
 
     pub fn choice(&self, id: &ItemId) -> Action {
-        self.choices.get(id).copied().unwrap_or(Action::Keep)
+        self.choices.get(id).map_or(Action::Keep, |c| c.action)
+    }
+
+    /// The list `item`'s key is on, if it has a key and the key is on one.
+    pub fn pinned(&self, item: &Item) -> Option<Pin> {
+        item.key.as_ref().and_then(|key| self.rules.pin(key))
     }
 
     /// Whether the list shows the filter's matches from every tab, while it
@@ -278,21 +323,21 @@ impl State {
     }
 
     /// Every non-keep choice in list order.
-    pub fn chosen(&self) -> Vec<(&Item, Action)> {
+    pub fn chosen(&self) -> Vec<(&Item, Choice)> {
         self.inventory
             .items
             .iter()
-            .map(|item| (item, self.choice(&item.id)))
-            .filter(|&(_, action)| action != Action::Keep)
+            .filter_map(|item| Some((item, *self.choices.get(&item.id)?)))
+            .filter(|(_, choice)| choice.action != Action::Keep)
             .collect()
     }
 
     fn requests(&self) -> Vec<Request> {
         self.chosen()
             .into_iter()
-            .map(|(item, action)| Request {
+            .map(|(item, choice)| Request {
                 id: item.id.clone(),
-                action,
+                action: choice.action,
             })
             .collect()
     }
@@ -302,9 +347,10 @@ impl State {
         self.chosen()
             .into_iter()
             .zip(decisions)
-            .map(|((item, action), decision)| Pending {
+            .map(|((item, choice), decision)| Pending {
                 item,
-                action,
+                action: choice.action,
+                by: choice.by,
                 result: match decision {
                     Decision::Run { targets, .. } => {
                         let footprint = targets
@@ -352,6 +398,7 @@ impl State {
     }
 
     fn key(&mut self, key: KeyEvent) -> Effect {
+        self.notice = None;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Effect::Quit;
         }
@@ -376,6 +423,8 @@ impl State {
                 self.mode = Mode::Filter;
             }
             KeyCode::Char('a') => self.show_small = !self.show_small,
+            KeyCode::Char('K') => return self.pin(Pin::Keep),
+            KeyCode::Char('C') => return self.pin(Pin::Clean),
             KeyCode::Char(' ') => self.toggle(),
             KeyCode::Left | KeyCode::Char('h') => self.cycle(false),
             KeyCode::Right | KeyCode::Char('l') => self.cycle(true),
@@ -450,7 +499,7 @@ impl State {
             Some(Action::Keep)
         };
         if let Some(next) = next {
-            self.choices.insert(item.id.clone(), next);
+            self.choose_by_hand(next);
         }
     }
 
@@ -464,8 +513,32 @@ impl State {
             .position(|&a| a == self.choice(&item.id))
             .unwrap_or(0);
         let step = if forward { 1 } else { offered.len() - 1 };
-        let next = offered[(at + step) % offered.len()];
-        self.choices.insert(item.id.clone(), next);
+        self.choose_by_hand(offered[(at + step) % offered.len()]);
+    }
+
+    fn choose_by_hand(&mut self, action: Action) {
+        if let Some(id) = self.cursor().cloned() {
+            let by = By::Hand;
+            self.choices.insert(id, Choice { action, by });
+        }
+    }
+
+    /// Puts the cursor row's key on the `pin` list, or takes it off when it
+    /// is there already. Every row with that key then takes what the rules
+    /// now preselect, even one chosen by hand. A row with no key ignores it.
+    fn pin(&mut self, pin: Pin) -> Effect {
+        let Some(key) = self.cursor_item().and_then(|item| item.key.clone()) else {
+            return Effect::None;
+        };
+        let next = (self.rules.pin(&key) != Some(pin)).then_some(pin);
+        self.rules.set_pin(key.clone(), next);
+        rules::preselect(&mut self.inventory.items, &self.rules);
+        for item in &self.inventory.items {
+            if item.key.as_ref() == Some(&key) {
+                self.choices.insert(item.id.clone(), choose(item, None));
+            }
+        }
+        Effect::Pin(key, next)
     }
 
     /// Moves the cursor; with no row to select, as on System, scrolls the
@@ -512,21 +585,23 @@ impl State {
         self.place_mut(view).cursor = Some(rows[next].1.clone());
     }
 
-    /// Takes a new listing. A choice follows its item; a new item starts at
-    /// its preselected action, and a gone one's choice is dropped.
-    fn replace(&mut self, snapshot: Snapshot, inventory: Inventory) {
+    /// Takes a new listing and preselects it. A choice follows its item,
+    /// whoever made it; a new item starts at its preselected action, and a
+    /// gone one's choice is dropped.
+    fn replace(&mut self, snapshot: Snapshot, mut inventory: Inventory) {
+        rules::preselect(&mut inventory.items, &self.rules);
         self.snapshot = snapshot;
         self.inventory = inventory;
         self.choices = self.chosen_again();
     }
 
-    fn chosen_again(&self) -> HashMap<ItemId, Action> {
+    fn chosen_again(&self) -> HashMap<ItemId, Choice> {
         self.inventory
             .items
             .iter()
             .map(|item| {
-                let wanted = self.choices.get(&item.id).copied();
-                (item.id.clone(), choose(item, wanted))
+                let kept = self.choices.get(&item.id).copied();
+                (item.id.clone(), choose(item, kept))
             })
             .collect()
     }
@@ -583,13 +658,14 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
 
     use crate::act::{self, Request};
-    use crate::model::{Action, Bytes, ItemId, Kind, Pid};
+    use crate::model::{Action, Bytes, ItemId, ItemKey, Kind, Pid};
+    use crate::rules::Pin;
 
     use super::super::fixture::{
-        MB, chars, key, listing, preselect, procs, start, state, tall, tree,
+        MB, chars, key, listing, procs, rules, server_key, start, state, tall, tree,
     };
     use super::super::tab::Tab;
-    use super::{CHROME, Effect, Event, Line, Mode, State, update};
+    use super::{By, CHROME, Choice, Effect, Event, Line, Mode, State, update};
 
     fn send(state: &mut State, events: impl IntoIterator<Item = Event>) -> Vec<Effect> {
         events.into_iter().map(|e| update(state, e)).collect()
@@ -755,7 +831,7 @@ mod tests {
             machine.push(proc);
         }
         let (snapshot, inventory) = listing(machine);
-        let mut s = State::new(snapshot, inventory, CHROME + 40);
+        let mut s = State::new(snapshot, inventory, rules(&[]), CHROME + 40);
 
         go_to(&mut s, &app("Chat"));
         let mut cycle = Vec::new();
@@ -938,7 +1014,7 @@ mod tests {
         let start = |keep: fn(Tab) -> bool| {
             let (snapshot, mut inventory) = listing(procs());
             inventory.items.retain(|i| keep(Tab::of(i.kind)));
-            State::new(snapshot, inventory, CHROME + 40)
+            State::new(snapshot, inventory, rules(&[]), CHROME + 40)
         };
         assert_eq!(start(|_| true).tab, Tab::Sessions);
         let dev = start(|tab| tab != Tab::Sessions);
@@ -1133,16 +1209,25 @@ mod tests {
         let mut grown = procs();
         grown.retain(|p| p.pid.0 != 200 && p.pid.0 != 201);
         let worker = grown.iter_mut().find(|p| p.pid.0 == 460).unwrap();
-        worker.own.as_mut().unwrap().footprint = Bytes(900 * MB);
+        let own = worker.own.as_mut().unwrap();
+        own.footprint = Bytes(900 * MB);
+        own.cwd = Some("/home/u/jobs".into());
         let mut newcomer = worker.clone();
         newcomer.pid = Pid(470);
-        newcomer.own.as_mut().unwrap().start = start(470);
+        let own = newcomer.own.as_mut().unwrap();
+        own.start = start(470);
+        own.cwd = Some("/home/u/mail".into());
         grown.push(newcomer);
-        let (snapshot, mut inventory) = listing(grown.clone());
-        for id in [tree(400), tree(460), tree(470)] {
-            preselect(&mut inventory, &id, Action::Kill);
-        }
-        preselect(&mut inventory, &tree(460), Action::Keep);
+        let dev = |folder: &str, command: &str| ItemKey::Dev {
+            folder: folder.into(),
+            command: command.into(),
+        };
+        s.rules = rules(&[
+            (&dev("~/.gradle/daemon/8.8", "GradleDaemon 8.8"), Pin::Clean),
+            (&dev("~/jobs", "worker --queue mail"), Pin::Keep),
+            (&dev("~/mail", "worker --queue mail"), Pin::Clean),
+        ]);
+        let (snapshot, inventory) = listing(grown.clone());
         update(&mut s, Event::Refresh(snapshot, inventory));
 
         assert_eq!(s.tab, Tab::Dev);
@@ -1185,15 +1270,98 @@ mod tests {
     }
 
     #[test]
-    fn preselection_starts_rows_unless_unbuilt_or_protected() {
-        let (snapshot, mut inventory) = listing(procs());
-        preselect(&mut inventory, &tree(200), Action::Kill);
-        preselect(&mut inventory, &tree(300), Action::Hibernate);
-        preselect(&mut inventory, &tree(103), Action::Close);
-        let s = State::new(snapshot, inventory, CHROME + 40);
-        assert_eq!(s.choice(&tree(200)), Action::Kill);
-        assert_eq!(s.choice(&tree(300)), Action::Keep);
-        assert_eq!(s.choice(&tree(103)), Action::Keep);
+    fn rows_open_at_what_the_rules_preselect() {
+        let (snapshot, inventory) = listing(procs());
+        let mut rules = rules(&[(&server_key(), Pin::Clean)]);
+        rules.agent_idle_days = 1;
+        let s = State::new(snapshot, inventory, rules, CHROME + 40);
+        assert_eq!(
+            s.choices[&tree(200)],
+            Choice {
+                action: Action::Kill,
+                by: By::Rule,
+            },
+            "the server's key is on the clean list"
+        );
+        let session = s.inventory.items.iter().find(|i| i.id == tree(300));
+        let hibernates = act::runs_on(session.unwrap(), Action::Hibernate);
+        assert_eq!(
+            s.choice(&tree(300)),
+            if hibernates {
+                Action::Hibernate
+            } else {
+                Action::Keep
+            },
+            "idle 4 days past a 1 day threshold: hibernate, never close"
+        );
+        assert_eq!(s.choice(&tree(400)), Action::Keep, "no rule matches it");
+    }
+
+    #[test]
+    fn k_and_c_toggle_the_rows_key_and_ask_for_the_file_to_be_written() {
+        let mut s = tall();
+        let key = server_key();
+        let rule = |action| Choice {
+            action,
+            by: By::Rule,
+        };
+        go_to(&mut s, &tree(200));
+        assert_eq!(
+            press(&mut s, &[KeyCode::Char('C')]),
+            [Effect::Pin(key.clone(), Some(Pin::Clean))]
+        );
+        assert_eq!(s.rules.pin(&key), Some(Pin::Clean));
+        assert_eq!(s.choices[&tree(200)], rule(Action::Kill));
+
+        assert_eq!(
+            press(&mut s, &[KeyCode::Char('K')]),
+            [Effect::Pin(key.clone(), Some(Pin::Keep))],
+            "K moves the key from clean to keep"
+        );
+        assert_eq!(s.rules.pin(&key), Some(Pin::Keep));
+        assert_eq!(s.choices[&tree(200)], rule(Action::Keep));
+        assert_eq!(
+            press(&mut s, &[KeyCode::Char('K')]),
+            [Effect::Pin(key.clone(), None)],
+            "pressed again, K takes it off"
+        );
+        assert_eq!(s.rules.pin(&key), None);
+
+        press(&mut s, &[KeyCode::Char(' ')]);
+        assert_eq!(s.choices[&tree(200)].by, By::Hand);
+        press(&mut s, &[KeyCode::Char('C'), KeyCode::Char('C')]);
+        assert_eq!(
+            s.choices[&tree(200)],
+            rule(Action::Keep),
+            "the rules' answer replaces the hand choice"
+        );
+        assert!(s.rules.pins.is_empty());
+
+        update(&mut s, Event::Failed("cannot write".into()));
+        assert_eq!(s.notice.as_deref(), Some("cannot write"));
+        press(&mut s, &[KeyCode::Down]);
+        assert_eq!(s.notice, None, "a key clears it");
+    }
+
+    #[test]
+    fn a_row_without_a_key_ignores_k_and_c() {
+        let mut s = tall();
+        go_to(&mut s, &tree(460));
+        let worker = s.inventory.items.iter().find(|i| i.id == tree(460));
+        assert_eq!(worker.unwrap().key, None, "no working folder, no key");
+        press(&mut s, &[KeyCode::Char(' ')]);
+        assert_eq!(
+            press(&mut s, &[KeyCode::Char('K'), KeyCode::Char('C')]),
+            [Effect::None, Effect::None]
+        );
+        assert!(s.rules.pins.is_empty());
+        assert_eq!(
+            s.choices[&tree(460)],
+            Choice {
+                action: Action::Kill,
+                by: By::Hand,
+            }
+        );
     }
 
     #[test]

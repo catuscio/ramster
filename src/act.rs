@@ -615,6 +615,7 @@ mod tests {
         });
         Item {
             id: id.parse().unwrap(),
+            key: None,
             kind,
             title: String::new(),
             footprint: Bytes(0),
@@ -627,7 +628,7 @@ mod tests {
             tty: None,
             age_secs: 0,
             idle_secs: None,
-            cpu_pct: 0.0,
+            cpu_pct: None,
             ports: Vec::new(),
             cwd: None,
             protected,

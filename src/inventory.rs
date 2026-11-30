@@ -3,9 +3,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::model::{
-    Action, AgentMeta, AppMeta, Bytes, Inventory, Item, ItemId, Kind, Leak, OwnProc, Pid, Proc,
-    ProcKey, Protected, Snapshot, Zone,
+    Action, AgentMeta, AppMeta, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Leak, OwnProc, Pid,
+    Proc, ProcKey, Protected, Snapshot, Zone,
 };
+use crate::title::dev_command;
 
 const TRANSPARENT: &[&str] = &[
     "zsh", "bash", "sh", "fish", "dash", "tcsh", "ksh", "login", "sudo", "env", "nohup", "script",
@@ -400,10 +401,17 @@ impl Ctx<'_> {
             .claude
             .then(|| self.agents.get(&root.pid).cloned())
             .flatten();
-        let cwd = own
-            .cwd
-            .as_ref()
-            .map(|c| self.tilde_prefix(&c.to_string_lossy()));
+        let cwd = own.cwd.as_deref().map(|c| self.tilde(c));
+        let key = match kind {
+            Kind::AgentSession => agent
+                .as_ref()
+                .and_then(|a| a.session_id.clone())
+                .filter(|id| !id.is_empty())
+                .map(ItemKey::Session),
+            _ => cwd
+                .clone()
+                .and_then(|folder| ItemKey::dev(folder, dev_command(&own.args))),
+        };
         let command = Some(short(&own.args, &self.home)).filter(|c| !c.is_empty());
         let label = &self.tree.nodes[&root.pid].label;
         let title = match kind {
@@ -427,6 +435,7 @@ impl Ctx<'_> {
                 pid: root.pid,
                 start: own.start,
             }),
+            key,
             kind,
             title,
             footprint: footprint(&members),
@@ -493,8 +502,13 @@ impl Ctx<'_> {
             theirs.then_some(Protected::NotOurs)
         };
         let oldest = members.iter().map(|m| m.own.start.0).min();
+        let key = match &id {
+            ItemId::App(id) => Some(ItemKey::App(id.clone())),
+            _ => None,
+        };
         Item {
             id,
+            key,
             kind: if app.is_some() {
                 Kind::App
             } else {
@@ -537,30 +551,35 @@ impl Ctx<'_> {
         members.iter().any(|m| self.mine.contains(&m.pid))
     }
 
-    /// CPU time the members used between the two snapshots, as a percentage of one core.
-    fn cpu_pct(&self, members: &[Member]) -> f32 {
-        let Some(prev) = self.prev else {
-            return 0.0;
-        };
+    /// CPU time the members used between the two snapshots, as a percentage
+    /// of one core; `None` without an earlier snapshot holding one of them,
+    /// so an unmeasured item never reads as idle.
+    fn cpu_pct(&self, members: &[Member]) -> Option<f32> {
+        let prev = self.prev?;
         let wall_ns = self.now.taken_at_ms.saturating_sub(prev.taken_at_ms) * 1_000_000;
         if wall_ns == 0 {
-            return 0.0;
+            return None;
         }
-        let used_ns: u64 = members
+        let used_ns = members
             .iter()
             .filter_map(|m| {
                 let before = prev.procs.get(&m.pid)?.own.as_ref()?;
                 (before.start == m.own.start)
                     .then(|| m.own.cpu_time_ns.saturating_sub(before.cpu_time_ns))
             })
-            .sum();
-        (used_ns as f64 / wall_ns as f64 * 100.0) as f32
+            .reduce(u64::saturating_add)?;
+        Some((used_ns as f64 / wall_ns as f64 * 100.0) as f32)
     }
 
-    fn tilde_prefix(&self, path: &str) -> String {
-        match path.strip_prefix(self.home.as_ref()) {
-            Some(rest) if !self.home.is_empty() => format!("~{rest}"),
-            _ => path.to_owned(),
+    /// `path` with the home folder, as a whole path component, shown as `~`.
+    fn tilde(&self, path: &Path) -> String {
+        let home = &self.now.home;
+        match path.strip_prefix(home) {
+            Ok(rest) if !home.as_os_str().is_empty() => match rest.to_string_lossy() {
+                rest if rest.is_empty() => "~".to_owned(),
+                rest => format!("~/{rest}"),
+            },
+            _ => path.to_string_lossy().into_owned(),
         }
     }
 }
@@ -628,8 +647,8 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::model::{
-        AgentMeta, AppMeta, Bytes, Host, Inventory, Item, ItemId, Kind, OwnProc, Pid, Proc,
-        ProcKey, Protected, Snapshot, StartTime, Zone,
+        AgentMeta, AppMeta, Bytes, Host, Inventory, Item, ItemId, ItemKey, Kind, OwnProc, Pid,
+        Proc, ProcKey, Protected, Snapshot, StartTime, Zone,
     };
 
     use super::build;
@@ -887,6 +906,7 @@ mod tests {
         let id = |pid| ItemId::Tree(key(&now, pid)).to_string();
 
         let session = item(&inv, &id(103));
+        assert_eq!(session.key, Some(ItemKey::Session("s-new".into())));
         assert_eq!(session.kind, Kind::AgentSession);
         assert_eq!(pids(session), [103, 104, 105, 106]);
         assert_eq!(session.footprint, Bytes((500 + 200 + 10 + 10) * MB));
@@ -900,6 +920,7 @@ mod tests {
         assert_eq!(codex.kind, Kind::AgentSession);
         assert_eq!(pids(codex), [800, 802]);
         assert_eq!(codex.title, "~/other");
+        assert_eq!(codex.key, None, "no session id known");
         assert_eq!(codex.idle_secs, None);
         assert_eq!(codex.protected, None);
 
@@ -909,12 +930,14 @@ mod tests {
         assert_eq!(server.ports, [3000]);
         assert_eq!(server.host.as_deref(), Some("launchd"));
         assert_eq!(server.title, "node ~/web/server.js");
+        assert_eq!(server.key, None, "no working folder known");
 
         let gradle = item(&inv, &id(300));
         assert_eq!(gradle.kind, Kind::Daemon);
         assert_eq!(pids(gradle), [300]);
 
         let chat = item(&inv, "app:Chat");
+        assert_eq!(chat.key, Some(ItemKey::App("Chat".into())));
         assert_eq!(chat.kind, Kind::App);
         assert_eq!(pids(chat), [400, 401]);
         assert_eq!(chat.footprint, Bytes(650 * MB));
@@ -936,6 +959,7 @@ mod tests {
         assert_eq!(shells.kind, Kind::System);
         assert_eq!(pids(shells), [102, 500, 501, 801]);
         let agent = item(&inv, "group:someagent");
+        assert_eq!((shells.key.as_ref(), agent.key.as_ref()), (None, None));
         assert_eq!(agent.kind, Kind::System);
         assert_eq!(agent.protected, Some(Protected::NotOurs));
 
@@ -1036,6 +1060,11 @@ mod tests {
             "two bundles named Foo: each goes by its folder"
         );
         assert_eq!(
+            item(&inv, "app:/Applications/Foo.app").key,
+            Some(ItemKey::App("/Applications/Foo.app".into())),
+            "an app's key is the text of its id"
+        );
+        assert_eq!(
             app("app:/home/u/Applications/Foo.app").2,
             meta("/home/u/Applications/Foo.app", Some(921))
         );
@@ -1049,6 +1078,69 @@ mod tests {
             app("app:Box").2,
             meta("/Applications/Box.app", Some(940)),
             "the backend Box started is older but is not the app"
+        );
+    }
+
+    #[test]
+    fn a_dev_key_names_the_same_program_across_restarts_and_its_folder() {
+        let moved = |snap: &mut Snapshot, pid: i32, to: i32, cwd: &str| {
+            let mut proc = snap.procs.remove(&Pid(pid)).unwrap();
+            proc.pid = Pid(to);
+            let own = proc.own.as_mut().unwrap();
+            own.start = StartTime(NOW - 5 - to as u64);
+            own.cwd = Some(cwd.into());
+            snap.procs.insert(Pid(to), proc);
+        };
+        let key_of = |snap: &Snapshot, pid: i32| {
+            let id = ItemId::Tree(key(snap, pid)).to_string();
+            let inv = build(snap, None, &HashMap::new());
+            item(&inv, &id).key.clone()
+        };
+        let mut before = machine();
+        moved(&mut before, 200, 200, "/home/u/web");
+        let server = key_of(&before, 200);
+        assert_eq!(
+            server.as_ref().map(ToString::to_string).as_deref(),
+            Some("dev:~/web::server.js")
+        );
+
+        let mut again = machine();
+        moved(&mut again, 201, 251, "/home/u/web");
+        again.procs.get_mut(&Pid(251)).unwrap().ppid = Pid(250);
+        moved(&mut again, 200, 250, "/home/u/web");
+        assert_ne!(key(&again, 250), key(&before, 200));
+        assert_eq!(key_of(&again, 250), server, "new pid and start, same key");
+
+        let mut elsewhere = machine();
+        moved(&mut elsewhere, 200, 200, "/home/u/shop");
+        assert_eq!(
+            key_of(&elsewhere, 200).unwrap().to_string(),
+            "dev:~/shop::server.js",
+            "another folder is another thing"
+        );
+        for (cwd, folder) in [
+            ("/home/u", "~"),
+            ("/home/user2/web", "/home/user2/web"),
+            ("/srv", "/srv"),
+        ] {
+            let mut snap = machine();
+            moved(&mut snap, 200, 200, cwd);
+            let key = key_of(&snap, 200).unwrap().to_string();
+            assert_eq!(key, format!("dev:{folder}::server.js"), "{cwd}");
+        }
+
+        let gradle = key_of(
+            &{
+                let mut snap = machine();
+                moved(&mut snap, 300, 300, "/home/u/.gradle/daemon/8.8");
+                snap
+            },
+            300,
+        );
+        assert_eq!(
+            gradle.unwrap().to_string(),
+            "dev:~/.gradle/daemon/8.8::GradleDaemon 8.8",
+            "the command part is the dev title without its folder"
         );
     }
 
@@ -1113,9 +1205,20 @@ mod tests {
 
         let inv = build(&now, Some(&prev), &HashMap::new());
         let rate = |pid| item(&inv, &ItemId::Tree(key(&now, pid)).to_string()).cpu_pct;
-        assert!((rate(200) - 50.0).abs() < 0.01, "{}", rate(200));
-        assert_eq!(rate(300), 0.0, "a reused pid is a new process");
-        assert_eq!(build(&now, None, &HashMap::new()).items[0].cpu_pct, 0.0);
+        let server = rate(200).unwrap();
+        assert!((server - 50.0).abs() < 0.01, "{server}");
+        assert_eq!(
+            rate(300),
+            None,
+            "a reused pid is a new process, not measured"
+        );
+        assert!(
+            build(&now, None, &HashMap::new())
+                .items
+                .iter()
+                .all(|i| i.cpu_pct.is_none()),
+            "one snapshot measures nothing"
+        );
     }
 
     #[test]

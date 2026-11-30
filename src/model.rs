@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -254,6 +254,91 @@ impl Serialize for ItemId {
     }
 }
 
+/// What an item is across restarts, for the keep and clean lists: no pid,
+/// start time or age. The text form (`app:<id>`, `session:<id>`,
+/// `dev:<folder>::<command>`) is what `list --json` prints and the rules
+/// file holds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ItemKey {
+    /// The same text as the app's `ItemId::App`.
+    App(String),
+    /// An agent session's session id.
+    Session(String),
+    /// A dev process tree: its working folder with home as `~`, then the
+    /// program and arguments `title::dev_command` names it by.
+    Dev { folder: String, command: String },
+}
+
+impl ItemKey {
+    /// `None` when either part is empty, or when the folder holds `::` and
+    /// so would not read back as itself.
+    pub fn dev(folder: String, command: String) -> Option<Self> {
+        (!folder.is_empty() && !folder.contains("::") && !command.is_empty())
+            .then_some(ItemKey::Dev { folder, command })
+    }
+}
+
+impl fmt::Display for ItemKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ItemKey::App(id) => write!(f, "app:{id}"),
+            ItemKey::Session(id) => write!(f, "session:{id}"),
+            ItemKey::Dev { folder, command } => write!(f, "dev:{folder}::{command}"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BadItemKey(pub String);
+
+impl fmt::Display for BadItemKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} is not an item key (app:<name>, session:<id>, dev:<folder>::<command>)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for BadItemKey {}
+
+/// A dev key's folder ends at its first `::`; the command may hold more.
+impl FromStr for ItemKey {
+    type Err = BadItemKey;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bad = || BadItemKey(text.to_owned());
+        let (scheme, rest) = text
+            .split_once(':')
+            .filter(|(_, rest)| !rest.is_empty())
+            .ok_or_else(bad)?;
+        match scheme {
+            "app" => Ok(ItemKey::App(rest.to_owned())),
+            "session" => Ok(ItemKey::Session(rest.to_owned())),
+            "dev" => {
+                let (folder, command) = rest.split_once("::").ok_or_else(bad)?;
+                ItemKey::dev(folder.to_owned(), command.to_owned()).ok_or_else(bad)
+            }
+            _ => Err(bad()),
+        }
+    }
+}
+
+impl Serialize for ItemKey {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for ItemKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protected {
@@ -287,6 +372,9 @@ pub struct AppMeta {
 #[derive(Clone, Debug, Serialize)]
 pub struct Item {
     pub id: ItemId,
+    /// `None` for system groups, and for sessions and dev trees whose
+    /// session id, folder or command is unknown.
+    pub key: Option<ItemKey>,
     pub kind: Kind,
     pub title: String,
     pub footprint: Bytes,
@@ -295,7 +383,8 @@ pub struct Item {
     pub tty: Option<String>,
     pub age_secs: u64,
     pub idle_secs: Option<u64>,
-    pub cpu_pct: f32,
+    /// `None` unless a member ran in both snapshots the inventory compared.
+    pub cpu_pct: Option<f32>,
     pub ports: Vec<u16>,
     pub cwd: Option<PathBuf>,
     pub protected: Option<Protected>,
@@ -319,4 +408,61 @@ pub struct Inventory {
     pub leak: Option<Leak>,
     pub other_users_procs: usize,
     pub items: Vec<Item>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ItemKey;
+
+    #[test]
+    fn item_keys_round_trip_through_text() {
+        let dev = |folder: &str, command: &str| ItemKey::Dev {
+            folder: folder.into(),
+            command: command.into(),
+        };
+        for (text, key) in [
+            ("app:Slack", ItemKey::App("Slack".into())),
+            (
+                "app:/Applications/Foo.app",
+                ItemKey::App("/Applications/Foo.app".into()),
+            ),
+            ("session:4f1c-9a", ItemKey::Session("4f1c-9a".into())),
+            ("dev:~/web::next dev", dev("~/web", "next dev")),
+            ("dev:~::http.server :9000", dev("~", "http.server :9000")),
+            (
+                "dev:/srv/api::serve --bind [::]:80",
+                dev("/srv/api", "serve --bind [::]:80"),
+            ),
+        ] {
+            assert_eq!(text.parse::<ItemKey>(), Ok(key.clone()), "{text}");
+            assert_eq!(key.to_string(), text);
+            assert_eq!(serde_json::to_value(&key).unwrap(), text);
+            assert_eq!(serde_json::from_value::<ItemKey>(text.into()).unwrap(), key);
+        }
+        for bad in [
+            "",
+            "Slack",
+            "app:",
+            "session:",
+            "dev:~/web",
+            "dev:::cmd",
+            "dev:~/web::",
+            "tree:12@345",
+            "group:zsh",
+        ] {
+            assert!(bad.parse::<ItemKey>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_dev_key_needs_both_parts_and_a_folder_that_reads_back() {
+        assert!(ItemKey::dev("~/web".into(), "next dev".into()).is_some());
+        assert_eq!(ItemKey::dev("".into(), "next dev".into()), None);
+        assert_eq!(ItemKey::dev("~/web".into(), "".into()), None);
+        assert_eq!(
+            ItemKey::dev("~/a::b".into(), "next dev".into()),
+            None,
+            "would read back as folder ~/a"
+        );
+    }
 }

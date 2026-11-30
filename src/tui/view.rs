@@ -4,11 +4,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line as Text, Span};
 
 use crate::model::{Action, Bytes, Item, Kind, Protected};
+use crate::rules::Pin;
 use crate::show::{self, dur, size};
+use crate::title::title;
 
-use super::state::{CHROME, Line, Mode, SMALL, State, offered, total};
+use super::state::{By, CHROME, Line, Mode, SMALL, State, offered, total};
 use super::tab::Tab;
-use super::title::title;
 
 /// Below this width the columns no longer fit.
 const MIN_WIDTH: u16 = 40;
@@ -16,6 +17,8 @@ const MIN_WIDTH: u16 = 40;
 const SLOT: u16 = 11;
 const DETAIL: u16 = 14;
 const SIZE: u16 = 6;
+/// `rule ` or `hand `: who chose a row, in the confirmation.
+const BY: u16 = 5;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
@@ -187,12 +190,14 @@ fn row(state: &State, frame: &mut Frame, cols: &Columns, y: u16, item: &Item) {
         frame.render_widget(slot(state.choice(&item.id)), at(cols.slot, y));
     }
     let closed = item.app.as_ref().is_some_and(|app| app.main.is_none());
-    let note = match item.protected {
+    let note = match (item.protected, state.pinned(item)) {
         _ if info_only => "",
-        Some(Protected::CurrentSession) => "  current session",
-        Some(Protected::NotOurs) => "  not ours",
-        None if closed => "  app not running",
-        None => "",
+        (Some(Protected::CurrentSession), _) => "  current session",
+        (Some(Protected::NotOurs), _) => "  not ours",
+        (None, Some(Pin::Keep)) => "  keep always",
+        (None, Some(Pin::Clean)) => "  clean always",
+        (None, None) if closed => "  app not running",
+        (None, None) => "",
     };
     let room = usize::from(cols.title.width).saturating_sub(note.len());
     let title = Text::from(vec![
@@ -225,14 +230,7 @@ fn slot(action: Action) -> Span<'static> {
 /// system groups: how many processes.
 fn detail(item: &Item) -> String {
     match item.kind {
-        Kind::AgentSession => format!(
-            "{:<5} idle {:>3}",
-            item.agent
-                .as_ref()
-                .and_then(|a| a.status.as_deref())
-                .unwrap_or("?"),
-            item.idle_secs.map_or_else(|| "?".to_owned(), dur),
-        ),
+        Kind::AgentSession => show::session(item),
         Kind::DevServer | Kind::Daemon | Kind::Other => {
             let ports: Vec<String> = item.ports.iter().map(|p| format!(":{p}")).collect();
             format!("{:>4}  {}", dur(item.age_secs), ports.join(","))
@@ -241,11 +239,19 @@ fn detail(item: &Item) -> String {
     }
 }
 
-/// Every non-keep choice with what `plan` says it would signal, then the
-/// total. Lines that do not fit are left out, with a `... N more` line.
+/// Every non-keep choice with who chose it (`rule` for what the rules
+/// preselected, `hand` for the person's own) and what `plan` says it would
+/// signal, then the total. Lines that do not fit are left out, with a
+/// `... N more` line.
 fn confirm(state: &State, frame: &mut Frame, area: Rect) {
     let pending = state.pending();
-    let cols = Columns::new(area);
+    let mut cols = Columns::new(area);
+    let by = Rect {
+        width: BY.min(cols.title.width),
+        ..cols.title
+    };
+    cols.title.x += by.width;
+    cols.title.width -= by.width;
     let mut put = |widget: Text, rect: Rect| {
         let rect = rect.intersection(area);
         if !rect.is_empty() {
@@ -267,6 +273,11 @@ fn confirm(state: &State, frame: &mut Frame, area: Rect) {
     for (offset, p) in pending.iter().take(shown).enumerate() {
         let y = area.y + 1 + offset as u16;
         put(Text::from(slot(p.action)), at(cols.slot, y));
+        let who = match p.by {
+            By::Rule => Span::styled("rule", BOLD),
+            By::Hand => Span::raw("hand"),
+        };
+        put(Text::from(who), at(by, y));
         let (detail, note) = match &p.result {
             Ok((count, _)) => (format!("{count} procs"), String::new()),
             Err(reason) => ("refused".to_owned(), format!("  {reason}")),
@@ -307,6 +318,11 @@ fn status_line(state: &State, frame: &mut Frame, area: Rect) {
         let text = format!("{} selected, {} ", chosen.len(), size(Bytes(bytes)));
         frame.render_widget(Text::styled(text, BOLD).right_aligned(), area);
     }
+    if let Some(notice) = &state.notice {
+        let text = format!(" {notice}");
+        frame.render_widget(Text::styled(text, Style::new().fg(Color::Red)), area);
+        return;
+    }
     let text = match state.mode {
         Mode::Filter => format!(" /{}", state.filter),
         _ if !state.filter.is_empty() => format!(" filter: {}  (esc clears)", state.filter),
@@ -324,10 +340,10 @@ fn hints(state: &State) -> &'static str {
         Mode::Confirm => " y/enter run   n/esc back   q quit",
         Mode::Filter => " type to filter   enter keep   esc clear   ↑↓ move",
         Mode::Browse if state.show_small => {
-            " space select  ←→ action  tab/1-4 tabs  / filter  a fewer  enter run  q quit"
+            " space/←→ action  tab/1-4 tabs  / filter  a fewer  K/C always  enter run  q quit"
         }
         Mode::Browse => {
-            " space select  ←→ action  tab/1-4 tabs  / filter  a all  enter run  q quit"
+            " space/←→ action  tab/1-4 tabs  / filter  a all  K/C always  enter run  q quit"
         }
     }
 }
@@ -366,13 +382,15 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyCode;
     use ratatui::style::{Color, Modifier};
+    use ratatui::text::Span;
 
-    use crate::model::ItemId;
+    use crate::model::{ItemId, ItemKey};
+    use crate::rules::Pin;
 
-    use super::super::fixture::{chars, key, state, tall, tree};
+    use super::super::fixture::{chars, key, listing, procs, rules, server_key, state, tall, tree};
     use super::super::state::{CHROME, Mode, State, update};
     use super::super::tab::Tab;
-    use super::view;
+    use super::{hints, view};
 
     fn draw(state: &State, width: u16, height: u16) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -489,8 +507,8 @@ mod tests {
         );
         assert!(session.starts_with(&slot), "{session}");
         assert!(
-            session.contains("idle  idle  4d") && session.ends_with("1000M"),
-            "{session}"
+            session.contains("  idle 4d") && session.ends_with("1000M"),
+            "status and idle time once: {session}"
         );
         let (y, mine) = find(&lines, "current session");
         assert!(
@@ -584,7 +602,7 @@ mod tests {
         find(&lines, " Run these?");
         let (_, server) = find(&lines, "web  server.js");
         assert!(
-            server.starts_with("  [kill     ] web  server.js"),
+            server.starts_with("  [kill     ] hand web  server.js"),
             "{server}"
         );
         assert!(
@@ -600,6 +618,101 @@ mod tests {
         let lines = screen(&draw(&s, 100, 30));
         find(&lines, "web  server.js");
         find(&lines, "Refactor billing");
+    }
+
+    #[test]
+    fn the_confirmation_marks_rows_the_rules_chose_apart_from_hand_chosen_ones() {
+        let gradle = ItemKey::Dev {
+            folder: "~/.gradle/daemon/8.8".into(),
+            command: "GradleDaemon 8.8".into(),
+        };
+        let (snapshot, inventory) = listing(procs());
+        let pins = rules(&[(&server_key(), Pin::Clean), (&gradle, Pin::Keep)]);
+        let mut s = State::new(snapshot, inventory, pins, CHROME + 40);
+        choose(&mut s, &tree(460), 1);
+        update(&mut s, key(KeyCode::Enter));
+        assert_eq!(s.mode, Mode::Confirm);
+
+        let lines = screen(&draw(&s, 100, 30));
+        let (_, server) = find(&lines, "web  server.js");
+        assert!(
+            server.starts_with("  [kill     ] rule web  server.js"),
+            "preselected and untouched: {server}"
+        );
+        let (_, worker) = find(&lines, "worker --queue mail");
+        assert!(
+            worker.starts_with("  [kill     ] hand worker --queue mail"),
+            "{worker}"
+        );
+        absent(&lines, &["GradleDaemon"]);
+
+        update(&mut s, key(KeyCode::Esc));
+        choose(&mut s, &tree(200), 1);
+        choose(&mut s, &tree(200), 1);
+        update(&mut s, key(KeyCode::Enter));
+        let lines = screen(&draw(&s, 100, 30));
+        let (_, server) = find(&lines, "web  server.js");
+        assert!(
+            server.starts_with("  [kill     ] hand web  server.js"),
+            "changed by hand, even back to the same action: {server}"
+        );
+    }
+
+    #[test]
+    fn a_row_whose_key_is_on_a_list_says_which() {
+        let gradle = ItemKey::Dev {
+            folder: "~/.gradle/daemon/8.8".into(),
+            command: "GradleDaemon 8.8".into(),
+        };
+        let (snapshot, inventory) = listing(procs());
+        let pins = rules(&[(&server_key(), Pin::Clean), (&gradle, Pin::Keep)]);
+        let mut s = State::new(snapshot, inventory, pins, CHROME + 40);
+        update(&mut s, key(KeyCode::Char('2')));
+        let lines = screen(&draw(&s, 100, 30));
+        let (_, server) = find(&lines, "web  server.js");
+        assert!(
+            server.starts_with("  [kill     ] web  server.js  clean always"),
+            "{server}"
+        );
+        let (_, daemon) = find(&lines, "GradleDaemon 8.8");
+        assert!(
+            daemon.starts_with("  [         ] GradleDaemon 8.8  keep always"),
+            "{daemon}"
+        );
+        let (_, worker) = find(&lines, "worker --queue mail");
+        assert!(!worker.contains("always"), "{worker}");
+
+        choose(&mut s, &tree(200), 0);
+        update(&mut s, key(KeyCode::Char('C')));
+        let lines = screen(&draw(&s, 100, 30));
+        let (_, server) = find(&lines, "web  server.js");
+        assert!(!server.contains("always"), "C took it off: {server}");
+    }
+
+    #[test]
+    fn every_key_hint_fits_in_80_columns() {
+        let mut s = tall();
+        let mut seen = Vec::new();
+        for event in [
+            key(KeyCode::Char('a')),
+            key(KeyCode::Char('a')),
+            key(KeyCode::Char('/')),
+            key(KeyCode::Esc),
+            key(KeyCode::Char(' ')),
+            key(KeyCode::Enter),
+        ] {
+            seen.push(hints(&s));
+            update(&mut s, event);
+        }
+        seen.push(hints(&s));
+        assert!(seen.iter().any(|hint| hint.contains("K/C")), "{seen:?}");
+        for hint in seen {
+            assert!(
+                Span::raw(hint).width() <= 80,
+                "{} columns: {hint}",
+                hint.len()
+            );
+        }
     }
 
     #[test]
