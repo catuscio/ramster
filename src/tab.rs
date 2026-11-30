@@ -1,4 +1,5 @@
-//! The tabs the list is split into.
+//! The tabs the list is split into, which also divide what holds memory in
+//! the panel and in a history sample.
 
 use crate::model::Kind;
 

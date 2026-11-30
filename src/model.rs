@@ -400,6 +400,34 @@ pub struct Leak {
     pub bytes_per_day: Bytes,
 }
 
+/// One line of the history file: what `ramster` measured when it ran. Times
+/// are epoch seconds. `leak` through `system` are what holds memory as
+/// `held` divides it, and `demand` is their sum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sample {
+    pub at: u64,
+    /// When the machine booted, so a reboot shows in the file.
+    pub boot: u64,
+    pub ram: Bytes,
+    pub wired: Bytes,
+    pub compressed: Bytes,
+    pub swap_used: Bytes,
+    pub leak: Bytes,
+    pub other_kernel: Bytes,
+    pub sessions: Bytes,
+    pub dev: Bytes,
+    pub apps: Bytes,
+    pub system: Bytes,
+    pub demand: Bytes,
+}
+
+impl Sample {
+    /// How long a sample stands for the present, in seconds: `list` and the
+    /// TUI record no other while the newest is younger, and the chart draws
+    /// none this young, its last column being the present already.
+    pub const FRESH: u64 = 60;
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Inventory {
     pub taken_at: u64,

@@ -1,18 +1,19 @@
 //! The panel under the list: what cleaning the chosen rows would release,
-//! and the memory held now placed at the time each holder started. Both
-//! draw `held`'s numbers and change the moment a choice does.
+//! and the memory held now placed at the time each holder started, with the
+//! history's measured samples over it. Both draw `held`'s numbers and change
+//! the moment a choice does.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding};
 
-use crate::model::Bytes;
+use crate::held::{self, Held, PARTS, Part, Window};
+use crate::model::{Action, Bytes, ItemId};
 use crate::show::{dur, size};
+use crate::tab::Tab;
 
-use super::held::{self, Held, PARTS, Part, Window};
 use super::state::State;
-use super::tab::Tab;
 use super::theme::Theme;
 
 pub const CHART_TITLE: &str =
@@ -21,6 +22,7 @@ pub const CHART_TITLE: &str =
 const GUTTER: u16 = 7;
 
 /// The preview in the top `preview` rows of `area`, the chart in the rest.
+/// The legend names the measured dots only while the chart shows one.
 pub fn draw(state: &State, theme: Theme, frame: &mut Frame, area: Rect, preview: u16) {
     let preview = Rect {
         height: preview.min(area.height),
@@ -31,12 +33,19 @@ pub fn draw(state: &State, theme: Theme, frame: &mut Frame, area: Rect, preview:
         height: area.height - preview.height,
         ..area
     };
+    let measured = if chart.is_empty() {
+        false
+    } else {
+        draw_chart(state, theme, frame, chart)
+    };
     if !preview.is_empty() {
-        draw_preview(state, theme, frame, preview);
+        draw_preview(state, theme, frame, preview, measured);
     }
-    if !chart.is_empty() {
-        draw_chart(state, theme, frame, chart);
-    }
+}
+
+/// The rows `state` would clean: those chosen for anything but keep.
+fn chosen(state: &State) -> impl Fn(&ItemId) -> bool {
+    |id| state.choice(id) != Action::Keep
 }
 
 /// The blocks the list, the panel and the confirmation sit in.
@@ -60,15 +69,16 @@ pub fn hint(theme: Theme, key: &str, what: &str) -> Line<'static> {
 }
 
 /// A stacked bar of the memory demand with a mark at physical RAM, a
-/// legend, and the numbers in words.
-fn draw_preview(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
+/// legend, and the numbers in words. The legend has the chart's measured
+/// dots when `measured`.
+fn draw_preview(state: &State, theme: Theme, frame: &mut Frame, area: Rect, measured: bool) {
     let block = block(theme, "Release preview")
         .title(Line::styled(" numbers are approximate ", theme.dim()).right_aligned())
         .title_bottom(hint(theme, "g", "hides graphs"))
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let held = held::now(&state.snapshot, &state.inventory, &state.choices);
+    let held = held::now(&state.snapshot, &state.inventory, chosen(state));
     let ram = state.inventory.host.ram.0;
     let width = inner.width;
     let rows: Vec<Rect> = (0..inner.height)
@@ -114,7 +124,7 @@ fn draw_preview(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
         frame.render_widget(Line::styled(text, theme.line(None)), label);
     }
     if let Some(&row) = rows.get(2) {
-        frame.render_widget(legend(&held, theme, width), row);
+        frame.render_widget(legend(&held, theme, width, measured), row);
     }
     if let Some(&row) = rows.get(3) {
         frame.render_widget(words(&held, ram, theme), row);
@@ -122,8 +132,9 @@ fn draw_preview(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
 }
 
 /// The parts with their colors and sizes, or without the sizes when they
-/// do not fit in `width`.
-fn legend(held: &Held, theme: Theme, width: u16) -> Line<'static> {
+/// do not fit in `width`, then the shading of what cleaning removes and,
+/// when `measured`, the dot of a measured sample.
+fn legend(held: &Held, theme: Theme, width: u16, measured: bool) -> Line<'static> {
     let line = |sizes: bool| {
         let mut spans = Vec::new();
         for part in PARTS {
@@ -141,6 +152,12 @@ fn legend(held: &Held, theme: Theme, width: u16) -> Line<'static> {
         }
         let (symbol, _) = theme.part(Part::Tab(Tab::Sessions), true);
         spans.push(Span::raw(format!("{symbol} cleaned")));
+        if measured {
+            let (symbol, style) = theme.measured(None);
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(symbol, style));
+            spans.push(Span::raw(" measured"));
+        }
         Line::from(spans)
     };
     let full = line(true);
@@ -233,15 +250,16 @@ fn mark(ram: u64, scale: u64, width: u16) -> Option<u16> {
 /// Stacked columns of the memory held now, each holder from its start;
 /// what cleaning would remove stacked on top, so the solid shape is what
 /// stays, and shown in a cell even when it is smaller than one. A line
-/// marks physical RAM.
-fn draw_chart(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
+/// marks physical RAM. Over them, a dot at the demand and one at the leak
+/// of the latest sample in each column. Whether it drew a dot.
+fn draw_chart(state: &State, theme: Theme, frame: &mut Frame, area: Rect) -> bool {
     let block = block(theme, CHART_TITLE)
         .title_bottom(hint(theme, "[ ]", state.window.label()))
         .padding(Padding::right(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height < 2 || inner.width <= GUTTER {
-        return;
+        return false;
     }
     let plot = Rect {
         x: inner.x + GUTTER,
@@ -252,16 +270,22 @@ fn draw_chart(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let series = held::series(
         &state.snapshot,
         &state.inventory,
-        &state.choices,
+        chosen(state),
         state.window,
         plot.width,
     );
-    let top = series.columns.iter().map(Held::demand).max().unwrap_or(0);
+    let measured = held::measured(&state.samples, series.from, series.to, plot.width);
+    let demands = series.columns.iter().map(Held::demand);
+    let top = demands
+        .chain(measured.iter().flatten().map(|sample| sample.demand.0))
+        .max()
+        .unwrap_or(0);
     let top = u128::from(top.max(series.ram).max(1));
     let rows = u128::from(plot.height);
-    let ram_row = (u128::from(series.ram) * rows / top).min(rows - 1) as u16;
+    let row_of = |bytes: u64| (u128::from(bytes) * rows / top).min(rows - 1) as u16;
+    let ram_row = row_of(series.ram);
     let buffer = frame.buffer_mut();
-    for (column, held) in series.columns.iter().enumerate() {
+    for (column, (held, sample)) in series.columns.iter().zip(&measured).enumerate() {
         let pieces = pieces(held, true);
         let mut drawn: Vec<Option<(Part, bool)>> = (0..u128::from(plot.height))
             .map(|row| piece_at(&pieces, (2 * row + 1) * top / (2 * rows)))
@@ -272,11 +296,10 @@ fn draw_chart(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
         if let Some(&(part, ..)) = going
             && !drawn.iter().any(|cell| matches!(cell, Some((_, true))))
         {
-            let row = (u128::from(held.after()) * rows / top).min(rows - 1) as usize;
-            drawn[row] = Some((part, true));
+            drawn[usize::from(row_of(held.after()))] = Some((part, true));
         }
         let x = plot.x + column as u16;
-        for (row, piece) in (0..plot.height).zip(drawn) {
+        for (row, &piece) in (0..plot.height).zip(&drawn) {
             let y = plot.bottom() - 1 - row;
             let Some(cell) = buffer.cell_mut((x, y)) else {
                 continue;
@@ -286,6 +309,14 @@ fn draw_chart(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
                     .set_style(theme.line(piece.map(|(part, _)| part)));
             } else if let Some((part, removed)) = piece {
                 let (symbol, style) = theme.part(part, removed);
+                cell.set_symbol(symbol).set_style(style);
+            }
+        }
+        for bytes in sample.iter().flat_map(|s| [s.leak, s.demand]) {
+            let row = row_of(bytes.0);
+            let under = drawn[usize::from(row)].map(|(part, _)| part);
+            if let Some(cell) = buffer.cell_mut((x, plot.bottom() - 1 - row)) {
+                let (symbol, style) = theme.measured(under);
                 cell.set_symbol(symbol).set_style(style);
             }
         }
@@ -323,14 +354,15 @@ fn draw_chart(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     ] {
         frame.render_widget(line.style(theme.dim()), axis);
     }
+    measured.iter().any(Option::is_some)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::held::Part;
     use crate::model::Bytes;
+    use crate::tab::Tab;
 
-    use super::super::held::Part;
-    use super::super::tab::Tab;
     use super::{cells, mark, piece_at};
 
     const G: u64 = 1 << 30;

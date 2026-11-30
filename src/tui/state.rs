@@ -4,12 +4,11 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
 
 use crate::act::{self, Decision, Refusal, Request};
-use crate::model::{Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Snapshot};
+use crate::held::Window;
+use crate::model::{Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Sample, Snapshot};
 use crate::rules::{self, Pin, Rules};
+use crate::tab::Tab;
 use crate::title::title;
-
-use super::held::Window;
-use super::tab::Tab;
 
 /// Rows under this footprint wait behind a `... N more` line.
 pub const SMALL: Bytes = Bytes(50 << 20);
@@ -86,6 +85,8 @@ pub struct State {
     pub graphs: bool,
     /// The span the panel's chart shows.
     pub window: Window,
+    /// What the history held when the screen opened, in file order.
+    pub samples: Vec<Sample>,
     /// The terminal's size.
     pub size: Size,
 }
@@ -136,6 +137,8 @@ pub enum Event {
     /// A listing nothing has preselected yet.
     Refresh(Snapshot, Inventory),
     Resize(Size),
+    /// The history's samples, read once the screen opens.
+    Samples(Vec<Sample>),
     /// An effect could not be carried out, and why.
     Failed(String),
 }
@@ -239,6 +242,10 @@ pub fn update(state: &mut State, event: Event) -> Effect {
             state.size = size;
             Effect::None
         }
+        Event::Samples(samples) => {
+            state.samples = samples;
+            Effect::None
+        }
         Event::Failed(why) => {
             state.notice = Some(why);
             Effect::None
@@ -267,6 +274,7 @@ impl State {
             show_small: false,
             graphs: true,
             window: Window::Day,
+            samples: Vec::new(),
             size,
         };
         state.choices = state.chosen_again();
@@ -725,16 +733,16 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
 
     use crate::act::{self, Request};
+    use crate::held::Window;
     use crate::model::{Action, Bytes, ItemId, ItemKey, Kind, Pid};
     use crate::rules::Pin;
+    use crate::tab::Tab;
 
     use super::super::fixture::{
         MB, chars, key, listing, procs, rules, server_key, size, start, state, tall, tree,
     };
     use ratatui::layout::Size;
 
-    use super::super::held::Window;
-    use super::super::tab::Tab;
     use super::{
         By, CHROME, Choice, Effect, Event, Line, Mode, PREVIEW, Split, State, split, update,
     };

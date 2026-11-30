@@ -6,11 +6,10 @@ use std::ffi::OsStr;
 
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::held::Part;
 use crate::model::{Action, Bytes};
+use crate::tab::Tab;
 use crate::title::Role;
-
-use super::held::Part;
-use super::tab::Tab;
 
 /// How many colors the terminal shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +82,8 @@ const ITALIC: Style = Style::new().add_modifier(Modifier::ITALIC);
 const FULL: &str = "█";
 /// What cleaning would remove, in the bar and the chart.
 const GOING: &str = "░";
+/// A measured sample on the chart.
+const DOT: &str = "●";
 
 impl Theme {
     pub const fn new(colors: Colors) -> Self {
@@ -299,6 +300,18 @@ impl Theme {
             (Part::Tab(_), _) => FULL,
         };
         (symbol, style)
+    }
+
+    /// A sample's measured demand or leak on the chart, drawn over a cell
+    /// of `under`: a dot, never a block like the stack, dark on the color of
+    /// what it covers or gold where nothing is.
+    pub fn measured(self, under: Option<Part>) -> (&'static str, Style) {
+        let back = under.and_then(|part| self.color(part_hue(part)));
+        let style = match (self.color(Hue::Ink), back) {
+            (Some(ink), Some(back)) => BOLD.fg(ink).bg(back),
+            _ => self.tint(BOLD, Hue::Gold, BOLD),
+        };
+        (DOT, style.remove_modifier(Modifier::DIM))
     }
 
     /// The line at physical RAM size, drawn over a cell of `under`.

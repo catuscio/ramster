@@ -8,12 +8,15 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::act::{self, Outcome, Request};
+use crate::act::{self, Decision, Outcome, Request};
 use crate::config::{self, Config};
-use crate::model::{Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Protected, Snapshot};
+use crate::model::{
+    Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Pid, ProcKey, Protected, Sample,
+    Snapshot,
+};
 use crate::rules::{self, Pin, Rules};
 use crate::show::{self, dur, section, size};
-use crate::{agents, inventory, sys};
+use crate::{agents, held, history, inventory, sys};
 
 /// The two snapshots `measure` compares, so CPU is a rate over this window.
 const CPU_WINDOW: Duration = Duration::from_millis(250);
@@ -25,8 +28,11 @@ pub const APPLY_USAGE: &str =
 pub const RULE_USAGE: &str =
     "ramster rule keep|clean|forget <key> ...\n       ramster rule list [--json]";
 
-pub fn list(json: bool, rules: &Rules) -> ExitCode {
-    let (_, mut inventory) = measure();
+/// Also records a sample in `history` when one is due there; a history it
+/// cannot read or write changes nothing.
+pub fn list(json: bool, rules: &Rules, history: &Path) -> ExitCode {
+    let (snapshot, mut inventory) = measure();
+    let _ = history::append_if_due(history, &held::sample(&snapshot, &inventory));
     rules::preselect(&mut inventory.items, rules);
     if json {
         print_json(&inventory)
@@ -45,6 +51,57 @@ pub fn measure() -> (Snapshot, Inventory) {
     let now = sys::snapshot();
     let inventory = inventory::build(&now, Some(&prev), &agents);
     (now, inventory)
+}
+
+/// `ramster sample`: records the machine now in `history`, however recent its
+/// newest sample, and prints the line and the file. Exits 1 when it cannot
+/// write the file.
+pub fn sample(history: &Path) -> ExitCode {
+    let sample = sample_of(&sys::snapshot());
+    if let Err(e) = history::append(history, &sample) {
+        eprintln!("ramster: {}: {e}", history.display());
+        return ExitCode::FAILURE;
+    }
+    let text = format!(
+        "{}\nappended to {}\n",
+        history::line(&sample),
+        history.display()
+    );
+    emit(|out| out.write_all(text.as_bytes()))
+}
+
+/// What `snapshot` measured, as a history sample.
+fn sample_of(snapshot: &Snapshot) -> Sample {
+    held::sample(snapshot, &inventory::build(snapshot, None, &HashMap::new()))
+}
+
+/// Records in `history` the machine as a run left it, `after`, so the
+/// history shows what the run released. A history it cannot write changes
+/// nothing.
+pub fn record_run(history: &Path, after: &Snapshot) {
+    let _ = history::append(history, &sample_of(after));
+}
+
+/// How many targets of a run are no longer running, and their footprint
+/// before the run.
+pub fn ended(before: &Snapshot, decisions: &[Decision], outcomes: &[Outcome]) -> (usize, Bytes) {
+    let mut gone: HashSet<ProcKey> = HashSet::new();
+    for (decision, outcome) in decisions.iter().zip(outcomes) {
+        let Decision::Run { targets, .. } = decision else {
+            continue;
+        };
+        let alive: &[Pid] = match outcome {
+            Outcome::Survived { pids } => pids,
+            _ => &[],
+        };
+        gone.extend(targets.iter().filter(|t| !alive.contains(&t.pid)));
+    }
+    let bytes = gone
+        .iter()
+        .filter_map(|t| before.procs.get(&t.pid)?.own.as_ref())
+        .map(|own| own.footprint.0)
+        .sum();
+    (gone.len(), Bytes(bytes))
 }
 
 /// `ramster rule`: puts keys on the keep or clean list, takes them off both,
@@ -151,8 +208,9 @@ impl RuleArgs {
 }
 
 /// Exits 0 when every outcome succeeded (`Outcome::succeeded`), 1 otherwise,
-/// and 2 without acting when any argument is wrong. `--dry-run` signals nothing.
-pub fn apply(args: &[&str]) -> ExitCode {
+/// and 2 without acting when any argument is wrong. `--dry-run` signals
+/// nothing. A run that ended a process records a sample in `history`.
+pub fn apply(args: &[&str], history: &Path) -> ExitCode {
     let args = match ApplyArgs::parse(args) {
         Ok(args) => args,
         Err(why) => {
@@ -168,6 +226,9 @@ pub fn apply(args: &[&str]) -> ExitCode {
     } else {
         act::execute(&decisions, args.wait, args.force)
     };
+    if !args.dry_run && ended(&snapshot, &decisions, &outcomes).0 > 0 {
+        record_run(history, &sys::snapshot());
+    }
     let reports: Vec<Report> = args
         .requests
         .iter()

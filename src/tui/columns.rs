@@ -8,9 +8,9 @@ use ratatui::text::{Line, Span};
 
 use crate::model::{Action, Bytes, Item, Snapshot};
 use crate::show::{self, dur, size};
+use crate::tab::Tab;
 use crate::title::{Parts, Role, title_parts};
 
-use super::tab::Tab;
 use super::theme::Theme;
 
 /// What a column holds.

@@ -2,15 +2,13 @@
 
 mod columns;
 #[cfg(test)]
-mod fixture;
-mod held;
+pub mod fixture;
 mod panel;
 mod state;
-mod tab;
 mod theme;
 mod view;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,11 +19,11 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event as Input, KeyEventKind};
 use ratatui::layout::Size;
 
-use crate::act::{self, Decision, Outcome, Request};
-use crate::model::{Bytes, Host, Pid, ProcKey, Snapshot};
+use crate::act::{self, Outcome, Request};
+use crate::model::{Bytes, Host, Snapshot};
 use crate::rules::Rules;
 use crate::show::{self, size};
-use crate::{agents, cli, config, inventory, sys};
+use crate::{agents, cli, config, held, history, inventory, sys};
 
 use state::{Effect, Event, State, update};
 use theme::Theme;
@@ -41,19 +39,21 @@ const POP_TITLE: &str = "\x1b[23;0t";
 const WAIT: Duration = Duration::from_secs(10);
 
 /// `rules` are what `path` holds now; `K` and `C` write changes to them back
-/// there. The colors are what `NO_COLOR` and `COLORTERM` ask for.
-pub fn run(rules: Rules, path: PathBuf) -> ExitCode {
+/// there. The chart shows the samples in `history`, which records one more
+/// when one is due, and one after a run that ends a process. The colors are
+/// what `NO_COLOR` and `COLORTERM` ask for.
+pub fn run(rules: Rules, path: PathBuf, history: &Path) -> ExitCode {
     let theme = Theme::detect(
         std::env::var_os("NO_COLOR").as_deref(),
         std::env::var_os("COLORTERM").as_deref(),
     );
     let picked = match Screen::open() {
-        Ok(mut screen) => pick(&mut screen.0, theme, rules, &path),
+        Ok(mut screen) => pick(&mut screen.0, theme, rules, &path, history),
         Err(e) => Err(e),
     };
     match picked {
         Ok(None) => ExitCode::SUCCESS,
-        Ok(Some(requests)) => apply(&requests),
+        Ok(Some(requests)) => apply(&requests, history),
         Err(e) => {
             eprintln!("ramster: {e}");
             ExitCode::FAILURE
@@ -95,15 +95,20 @@ fn title(escapes: &[&str]) {
         .and_then(|()| out.flush());
 }
 
-/// Shows the list until the person quits (`None`) or confirms requests.
+/// Shows the list until the person quits (`None`) or confirms requests. A
+/// history it cannot read or write leaves the chart without samples.
 fn pick(
     terminal: &mut DefaultTerminal,
     theme: Theme,
     rules: Rules,
     path: &Path,
+    history: &Path,
 ) -> io::Result<Option<Vec<Request>>> {
     let (snapshot, inventory) = cli::measure();
+    let _ = history::append_if_due(history, &held::sample(&snapshot, &inventory));
+    let samples = history::read(history).unwrap_or_default();
     let mut state = State::new(snapshot, inventory, rules, terminal.size()?);
+    update(&mut state, Event::Samples(samples));
     let mut due = Instant::now() + REFRESH;
     loop {
         terminal.draw(|frame| view::view(&state, theme, frame))?;
@@ -148,13 +153,17 @@ fn refresh(prev: &Snapshot) -> Event {
 
 /// Runs `requests` through the same `plan` and `execute` as `apply`, on a
 /// fresh inventory, then prints one line per request and what changed.
-/// Exits as `apply` does.
-fn apply(requests: &[Request]) -> ExitCode {
+/// Exits as `apply` does, and records a sample in `history` as it does.
+fn apply(requests: &[Request], history: &Path) -> ExitCode {
     let before = sys::snapshot();
     let inventory = inventory::build(&before, None, &HashMap::new());
     let decisions = act::plan(&inventory, &before, requests);
     let outcomes = act::execute(&decisions, WAIT, false);
     let after = sys::snapshot();
+    let ended = cli::ended(&before, &decisions, &outcomes);
+    if ended.0 > 0 {
+        cli::record_run(history, &after);
+    }
 
     let mut out = String::new();
     for (req, outcome) in requests.iter().zip(&outcomes) {
@@ -164,38 +173,13 @@ fn apply(requests: &[Request]) -> ExitCode {
             show::outcome(&req.id, req.action, outcome, false)
         );
     }
-    out += &summary(
-        &before.host,
-        &after.host,
-        ended(&before, &decisions, &outcomes),
-    );
+    out += &summary(&before.host, &after.host, ended);
     let printed = io::stdout().lock().write_all(out.as_bytes());
     if printed.is_ok() && outcomes.iter().all(Outcome::succeeded) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
-}
-
-/// How many targets are no longer running, and their footprint before the run.
-fn ended(before: &Snapshot, decisions: &[Decision], outcomes: &[Outcome]) -> (usize, Bytes) {
-    let mut gone: HashSet<ProcKey> = HashSet::new();
-    for (decision, outcome) in decisions.iter().zip(outcomes) {
-        let Decision::Run { targets, .. } = decision else {
-            continue;
-        };
-        let alive: &[Pid] = match outcome {
-            Outcome::Survived { pids } => pids,
-            _ => &[],
-        };
-        gone.extend(targets.iter().filter(|t| !alive.contains(&t.pid)));
-    }
-    let bytes = gone
-        .iter()
-        .filter_map(|t| before.procs.get(&t.pid)?.own.as_ref())
-        .map(|own| own.footprint.0)
-        .sum();
-    (gone.len(), Bytes(bytes))
 }
 
 fn summary(before: &Host, after: &Host, (count, bytes): (usize, Bytes)) -> String {

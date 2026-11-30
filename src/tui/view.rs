@@ -6,12 +6,12 @@ use ratatui::widgets::{Clear, Widget};
 use crate::model::{Action, Bytes, Host, Item, Kind, Protected};
 use crate::rules::Pin;
 use crate::show::{self, gib, size};
+use crate::tab::Tab;
 use crate::title::title;
 
 use super::columns::{self, Cell, Placed, Row, clip, place, slot};
 use super::panel::{self, hint, rounded};
 use super::state::{By, CHROME, Line, Mode, SMALL, State, offered, split, total};
-use super::tab::Tab;
 use super::theme::{Ram, Theme};
 
 /// Below this width the columns no longer fit.
@@ -490,15 +490,16 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
     use ratatui::style::{Color, Modifier};
 
-    use crate::model::{ItemId, ItemKey};
+    use crate::held::Part;
+    use crate::model::{Bytes, ItemId, ItemKey, Sample};
     use crate::rules::Pin;
+    use crate::tab::Tab;
 
     use super::super::fixture::{
-        chars, key, listing, procs, rules, server_key, size, state, tall, tree,
+        DAY, NOW, chars, key, listing, procs, rules, server_key, size, state, tall, tree,
     };
     use super::super::panel::CHART_TITLE;
-    use super::super::state::{CHROME, Mode, State, update};
-    use super::super::tab::Tab;
+    use super::super::state::{CHROME, Event, Mode, State, update};
     use super::super::theme::{Colors, Theme};
     use super::view;
 
@@ -1159,6 +1160,87 @@ mod tests {
         let lines = screen(&draw(&s, 120, 47));
         find(&lines, "[ ] since boot");
         find(&lines, "boot, 10d ago");
+    }
+
+    /// Where `●` is drawn below the chart's title, top to bottom.
+    fn dots(lines: &[String]) -> Vec<(usize, usize)> {
+        let below = find(lines, CHART_TITLE).0;
+        let on = |(y, line): (usize, &String)| {
+            let at = line.chars().enumerate().filter(|&(_, c)| c == '●');
+            at.map(move |(x, _)| (x, y)).collect::<Vec<_>>()
+        };
+        lines.iter().enumerate().skip(below).flat_map(on).collect()
+    }
+
+    #[test]
+    fn the_chart_dots_the_samples_in_its_window_and_the_legend_names_them_only_then() {
+        const G: u64 = 1 << 30;
+        let two_days_ago = Sample {
+            at: NOW - 2 * DAY,
+            boot: NOW - 10 * DAY,
+            ram: Bytes(24 * G),
+            wired: Bytes(9 * G),
+            compressed: Bytes(0),
+            swap_used: Bytes(0),
+            leak: Bytes(3 * G),
+            other_kernel: Bytes(6 * G),
+            sessions: Bytes(4 * G),
+            dev: Bytes(G),
+            apps: Bytes(15 * G),
+            system: Bytes(G),
+            demand: Bytes(30 * G),
+        };
+        let just_now = Sample {
+            at: NOW - 30,
+            ..two_days_ago
+        };
+        let mut s = tall();
+        absent(&screen(&draw(&s, 120, 47)), &["measured", "●"]);
+        update(&mut s, Event::Samples(vec![two_days_ago, just_now]));
+        let lines = screen(&draw(&s, 120, 47));
+        find(&lines, "[ ] last 24 hours");
+        absent(&lines, &["measured", "●"]);
+
+        update(&mut s, key(KeyCode::Char(']')));
+        let terminal = draw(&s, 120, 47);
+        let lines = screen(&terminal);
+        let (_, legend) = find(&lines, "░ cleaned");
+        assert!(
+            inside(legend).ends_with("░ cleaned  ● measured"),
+            "{legend}"
+        );
+        let drawn = dots(&lines);
+        assert_eq!(drawn.len(), 2, "its demand and its leak: {drawn:?}");
+        let ((x, demand), (leak_x, leak)) = (drawn[0], drawn[1]);
+        assert_eq!(x, leak_x, "in one column");
+        assert!(demand < leak, "the demand above the leak");
+        let axis = find(&lines, "7d ago").0;
+        let (left, right) = (column(&lines, axis, "7d ago"), end(&lines, axis, "now"));
+        assert_eq!(
+            x,
+            left + (5 * (right - left)).div_ceil(7) - 1,
+            "5 of the 7 days across"
+        );
+        assert!(
+            lines[demand].contains(" 30.0G"),
+            "the scale reaches the measured demand: {}",
+            lines[demand]
+        );
+        let cell = |y: usize| buffer(&terminal)[(x as u16, y as u16)].clone();
+        let (_, over_kernel) = THEME.measured(Some(Part::Kernel));
+        let (_, over_nothing) = THEME.measured(None);
+        assert_eq!(
+            (cell(leak).fg, cell(leak).bg),
+            (over_kernel.fg.unwrap(), over_kernel.bg.unwrap()),
+            "a dot in the stack keeps the stack's color behind it"
+        );
+        assert_eq!(cell(demand).fg, over_nothing.fg.unwrap());
+
+        let lines = screen(&draw(&s, 80, 24));
+        find(&lines, "after cleaning");
+        absent(&lines, &[CHART_TITLE, "measured"]);
+        let terminal = draw_in(&s, Theme::new(Colors::None), 120, 47);
+        assert_eq!(dots(&screen(&terminal)).len(), 2, "no color, still dots");
     }
 
     #[test]
