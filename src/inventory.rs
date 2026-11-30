@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::model::{
-    Action, AgentMeta, Bytes, Inventory, Item, ItemId, Kind, Leak, OwnProc, Pid, Proc, ProcKey,
-    Protected, Snapshot, Zone,
+    Action, AgentMeta, AppMeta, Bytes, Inventory, Item, ItemId, Kind, Leak, OwnProc, Pid, Proc,
+    ProcKey, Protected, Snapshot, Zone,
 };
 
 const TRANSPARENT: &[&str] = &[
@@ -26,6 +26,9 @@ const DAEMON_MARKERS: &[&str] = &["GradleDaemon", "KotlinCompileDaemon"];
 const LEAK_ZONES: &[&str] = &["data.kalloc.1024", "data_shared.kalloc.1024"];
 const LEAK_FLOOR: u64 = 1 << 30;
 const DAY_SECS: u64 = 86_400;
+/// Apps the system runs, such as Finder, Dock and loginwindow; quitting
+/// loginwindow logs the user out.
+const SYSTEM_APPS: &str = "/System/Library/";
 
 pub fn build(
     now: &Snapshot,
@@ -69,6 +72,14 @@ pub fn is_claude(p: &Proc, home: &Path) -> bool {
     classify(p, &home.to_string_lossy()).0 == Class::Claude
 }
 
+/// Whether `exe` sits directly in `<bundle>/Contents/MacOS/`: the app
+/// itself, not a helper in a nested bundle.
+pub fn is_main_exe(bundle: &Path, exe: &Path) -> bool {
+    exe.parent()
+        .and_then(|dir| dir.strip_prefix(bundle).ok())
+        .is_some_and(|rest| rest == Path::new("Contents/MacOS"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     Claude,
@@ -78,10 +89,11 @@ enum Class {
     System,
 }
 
-/// ram.py's `classify`: the class, and the label that names an app or system bucket.
-fn classify(p: &Proc, home: &str) -> (Class, String) {
+/// ram.py's `classify`: the class, the label that names an app or system
+/// bucket, and an app's bundle folder.
+fn classify(p: &Proc, home: &str) -> (Class, String, Option<PathBuf>) {
     if p.pid == Pid(0) {
-        return (Class::System, "kernel_task".to_owned());
+        return (Class::System, "kernel_task".to_owned(), None);
     }
     let path = exe_path(p);
     let base = basename(&path);
@@ -90,7 +102,7 @@ fn classify(p: &Proc, home: &str) -> (Class, String) {
         .unwrap_or(base);
     let bundle = app_bundle(&path)
         .filter(|_| !PACKAGE_PREFIXES.iter().any(|pre| path.starts_with(pre)))
-        .filter(|b| !is_interpreter(b));
+        .filter(|(_, name)| !is_interpreter(name));
     let (class, label) = match bundle {
         None if [base, shown]
             .iter()
@@ -98,13 +110,14 @@ fn classify(p: &Proc, home: &str) -> (Class, String) {
         {
             (Class::Claude, "claude")
         }
-        Some(bundle) => (Class::App, bundle),
+        Some((_, name)) => (Class::App, name),
         None if TRANSPARENT.contains(&base) => (Class::Shell, base),
         None if is_interpreter(base) => (Class::Dev, shown),
         None if is_background(&path, home) => (Class::System, base),
         None => (Class::Dev, shown),
     };
-    (class, label.to_owned())
+    let folder = bundle.map(|(folder, _)| PathBuf::from(folder));
+    (class, label.to_owned(), folder)
 }
 
 /// ram.py's `comm`: `ps` prints argv[0], or the kernel's short name when argv is unreadable.
@@ -130,13 +143,15 @@ fn basename(path: &str) -> &str {
         .trim_start_matches('-')
 }
 
-/// The first `/<name>.app/` in the path.
-fn app_bundle(path: &str) -> Option<&str> {
-    let parts: Vec<&str> = path.split('/').collect();
-    parts
-        .get(1..parts.len().saturating_sub(1))?
-        .iter()
-        .find_map(|part| part.strip_suffix(".app").filter(|name| !name.is_empty()))
+/// The first `/<name>.app/` in the path: the folder up to it, and the name.
+fn app_bundle(path: &str) -> Option<(&str, &str)> {
+    let slashes: Vec<usize> = path.match_indices('/').map(|(at, _)| at).collect();
+    slashes.windows(2).find_map(|pair| {
+        let name = path[pair[0] + 1..pair[1]]
+            .strip_suffix(".app")
+            .filter(|name| !name.is_empty())?;
+        Some((&path[..pair[1]], name))
+    })
 }
 
 pub fn is_interpreter(name: &str) -> bool {
@@ -170,6 +185,8 @@ struct Node<'a> {
     proc: &'a Proc,
     class: Class,
     label: String,
+    /// The bundle folder of an app process.
+    bundle: Option<PathBuf>,
 }
 
 pub struct Tree<'a> {
@@ -199,8 +216,14 @@ impl<'a> Tree<'a> {
         let nodes = procs
             .iter()
             .map(|&proc| {
-                let (class, label) = classify(proc, &home);
-                (proc.pid, Node { proc, class, label })
+                let (class, label, bundle) = classify(proc, &home);
+                let node = Node {
+                    proc,
+                    class,
+                    label,
+                    bundle,
+                };
+                (proc.pid, node)
             })
             .collect();
         Self {
@@ -420,52 +443,94 @@ impl Ctx<'_> {
                 .then_some(Protected::CurrentSession),
             preselected: Action::Keep,
             agent,
+            app: None,
         })
     }
 
-    /// Unclaimed processes, apps by bundle and the rest by name.
+    /// Unclaimed processes: apps by bundle folder, the rest by name. An app
+    /// is known by its name unless another bundle of that name runs too;
+    /// then each is known by its folder.
     fn bucket_items(&self, loose: &[Pid]) -> Vec<Item> {
-        let mut buckets: HashMap<(Kind, &str), Vec<Member>> = HashMap::new();
+        let mut apps: HashMap<(&Path, &str), Vec<Member>> = HashMap::new();
+        let mut groups: HashMap<&str, Vec<Member>> = HashMap::new();
         for m in self.measured(loose) {
             let node = &self.tree.nodes[&m.pid];
-            let kind = if node.class == Class::App {
+            match &node.bundle {
+                Some(bundle) => apps.entry((bundle, &node.label)).or_default().push(m),
+                None => groups.entry(&node.label).or_default().push(m),
+            }
+        }
+        let mut bundles_named: HashMap<&str, usize> = HashMap::new();
+        for &(_, name) in apps.keys() {
+            *bundles_named.entry(name).or_default() += 1;
+        }
+        let apps = apps.into_iter().map(|((bundle, name), members)| {
+            let id = match bundles_named[name] {
+                1 => name.to_owned(),
+                _ => bundle.to_string_lossy().into_owned(),
+            };
+            let app = AppMeta {
+                bundle: bundle.to_owned(),
+                main: self.main(bundle, &members),
+            };
+            self.bucket(ItemId::App(id), name, &members, Some(app))
+        });
+        let groups = groups.into_iter().map(|(label, members)| {
+            self.bucket(ItemId::Group(label.to_owned()), label, &members, None)
+        });
+        apps.chain(groups).collect()
+    }
+
+    /// An app bucket when `app` is given, else a system group. System groups
+    /// and apps in `SYSTEM_APPS` are not ours to end.
+    fn bucket(&self, id: ItemId, title: &str, members: &[Member], app: Option<AppMeta>) -> Item {
+        let theirs = app
+            .as_ref()
+            .is_none_or(|app| app.bundle.starts_with(SYSTEM_APPS));
+        let protected = if self.touches_me(members) {
+            Some(Protected::CurrentSession)
+        } else {
+            theirs.then_some(Protected::NotOurs)
+        };
+        let oldest = members.iter().map(|m| m.own.start.0).min();
+        Item {
+            id,
+            kind: if app.is_some() {
                 Kind::App
             } else {
                 Kind::System
-            };
-            buckets.entry((kind, &node.label)).or_default().push(m);
+            },
+            title: title.to_owned(),
+            footprint: footprint(members),
+            members: keys(members),
+            host: None,
+            tty: None,
+            age_secs: oldest.map_or(0, |t| self.taken_at.saturating_sub(t)),
+            idle_secs: None,
+            cpu_pct: self.cpu_pct(members),
+            ports: ports(members),
+            cwd: None,
+            protected,
+            preselected: Action::Keep,
+            agent: None,
+            app,
         }
-        buckets
-            .into_iter()
-            .map(|((kind, label), members)| {
-                let oldest = members.iter().map(|m| m.own.start.0).min();
-                let protected = if self.touches_me(&members) {
-                    Some(Protected::CurrentSession)
-                } else {
-                    (kind == Kind::System).then_some(Protected::NotOurs)
-                };
-                Item {
-                    id: match kind {
-                        Kind::App => ItemId::App(label.to_owned()),
-                        _ => ItemId::Group(label.to_owned()),
-                    },
-                    kind,
-                    title: label.to_owned(),
-                    footprint: footprint(&members),
-                    members: keys(&members),
-                    host: None,
-                    tty: None,
-                    age_secs: oldest.map_or(0, |t| self.taken_at.saturating_sub(t)),
-                    idle_secs: None,
-                    cpu_pct: self.cpu_pct(&members),
-                    ports: ports(&members),
-                    cwd: None,
-                    protected,
-                    preselected: Action::Keep,
-                    agent: None,
-                }
+    }
+
+    /// The member running from directly inside `<bundle>/Contents/MacOS/`.
+    /// One started from outside the app wins over one the app started (a
+    /// backend next to the main executable), then the oldest.
+    fn main(&self, bundle: &Path, members: &[Member]) -> Option<ProcKey> {
+        let pids: HashSet<Pid> = members.iter().map(|m| m.pid).collect();
+        members
+            .iter()
+            .map(|m| (m, self.tree.nodes[&m.pid].proc))
+            .filter(|(_, proc)| is_main_exe(bundle, Path::new(exe_path(proc).as_ref())))
+            .min_by_key(|(m, proc)| (pids.contains(&proc.ppid), m.own.start.0, m.pid))
+            .map(|(m, _)| ProcKey {
+                pid: m.pid,
+                start: m.own.start,
             })
-            .collect()
     }
 
     fn touches_me(&self, members: &[Member]) -> bool {
@@ -563,8 +628,8 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::model::{
-        AgentMeta, Bytes, Host, Inventory, Item, ItemId, Kind, OwnProc, Pid, Proc, ProcKey,
-        Protected, Snapshot, StartTime, Zone,
+        AgentMeta, AppMeta, Bytes, Host, Inventory, Item, ItemId, Kind, OwnProc, Pid, Proc,
+        ProcKey, Protected, Snapshot, StartTime, Zone,
     };
 
     use super::build;
@@ -854,6 +919,14 @@ mod tests {
         assert_eq!(pids(chat), [400, 401]);
         assert_eq!(chat.footprint, Bytes(650 * MB));
         assert_eq!(chat.protected, None);
+        assert_eq!(
+            chat.app,
+            Some(AppMeta {
+                bundle: "/Applications/Chat.app".into(),
+                main: Some(key(&now, 400)),
+            }),
+            "the outer bundle, not the helper's"
+        );
 
         let terminal = item(&inv, "app:Term");
         assert_eq!(pids(terminal), [100]);
@@ -884,6 +957,99 @@ mod tests {
         assert_eq!(order, sorted);
         assert_eq!(inv.items[0].kind, Kind::AgentSession);
         assert_eq!(inv.items.last().unwrap().kind, Kind::System);
+    }
+
+    #[test]
+    fn apps_know_their_bundle_and_main_and_whether_they_are_ours() {
+        let mut now = machine();
+        let apps = [
+            spec(
+                900,
+                1,
+                "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+                &[],
+            ),
+            spec(
+                910,
+                1,
+                "/System/Applications/Calc.app/Contents/MacOS/Calc",
+                &[],
+            ),
+            spec(920, 1, "/Applications/Foo.app/Contents/MacOS/Foo", &[]),
+            spec(
+                921,
+                1,
+                "/home/u/Applications/Foo.app/Contents/MacOS/Foo",
+                &[],
+            ),
+            spec(
+                930,
+                1,
+                "/Applications/Notes.app/Contents/PlugIns/Widget.appex/Contents/MacOS/Widget",
+                &[],
+            ),
+            spec(940, 1, "/Applications/Box.app/Contents/MacOS/Box", &[]),
+            spec(
+                941,
+                940,
+                "/Applications/Box.app/Contents/MacOS/box-backend",
+                &[],
+            ),
+        ];
+        now.procs
+            .extend(apps.into_iter().map(|s| (Pid(s.pid), mine(s))));
+        let inv = build(&now, None, &HashMap::new());
+        let app = |id: &str| {
+            let item = item(&inv, id);
+            assert_eq!(item.kind, Kind::App, "{id}");
+            (
+                item.title.as_str(),
+                item.protected,
+                item.app.clone().unwrap(),
+            )
+        };
+        let meta = |bundle: &str, main: Option<i32>| AppMeta {
+            bundle: bundle.into(),
+            main: main.map(|pid| key(&now, pid)),
+        };
+
+        assert_eq!(
+            app("app:Dock"),
+            (
+                "Dock",
+                Some(Protected::NotOurs),
+                meta("/System/Library/CoreServices/Dock.app", Some(900))
+            ),
+            "a system app is not ours to quit"
+        );
+        assert_eq!(
+            app("app:Calc"),
+            (
+                "Calc",
+                None,
+                meta("/System/Applications/Calc.app", Some(910))
+            )
+        );
+        assert_eq!(
+            app("app:/Applications/Foo.app"),
+            ("Foo", None, meta("/Applications/Foo.app", Some(920))),
+            "two bundles named Foo: each goes by its folder"
+        );
+        assert_eq!(
+            app("app:/home/u/Applications/Foo.app").2,
+            meta("/home/u/Applications/Foo.app", Some(921))
+        );
+        assert!(!inv.items.iter().any(|i| i.id.to_string() == "app:Foo"));
+        assert_eq!(
+            app("app:Notes"),
+            ("Notes", None, meta("/Applications/Notes.app", None)),
+            "only a widget runs: no app to ask"
+        );
+        assert_eq!(
+            app("app:Box").2,
+            meta("/Applications/Box.app", Some(940)),
+            "the backend Box started is older but is not the app"
+        );
     }
 
     #[test]

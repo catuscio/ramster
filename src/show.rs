@@ -37,17 +37,44 @@ pub fn section(kind: Kind) -> &'static str {
     }
 }
 
-/// One `apply` result: `<id> <action>: <outcome>`.
+/// One `apply` result: `<id> <action>: <outcome>`. Quit and restart ask an
+/// app to quit and never signal it, so their lines say so.
 pub fn outcome(id: &ItemId, action: Action, outcome: &Outcome, forced: bool) -> String {
     let head = format!("{id} {action}");
+    let app = matches!(action, Action::Quit | Action::Restart);
+    let restart = action == Action::Restart;
+    let either = |restarted: &'static str| if restart { restarted } else { "" };
     match outcome {
+        Outcome::Done { pids: ended } if app => format!(
+            "{head}: done, ended {}{}",
+            pids(ended),
+            either(" and opened it again")
+        ),
         Outcome::Done { pids: ended } => format!("{head}: done, signalled {}", pids(ended)),
+        Outcome::Survived { pids: alive } if app && alive.is_empty() => {
+            format!("{head}: survived, it ended but did not open again")
+        }
+        Outcome::Survived { pids: alive } if app => format!(
+            "{head}: survived, still running {}{}{}",
+            pids(alive),
+            either(", not opened again"),
+            if forced {
+                " (--force never kills an app)"
+            } else {
+                ""
+            },
+        ),
         Outcome::Survived { pids: alive } if forced => {
             format!("{head}: survived, still running {}", pids(alive))
         }
         Outcome::Survived { pids: alive } => format!(
             "{head}: survived, still running {} (--force sends SIGKILL)",
             pids(alive)
+        ),
+        Outcome::WouldRun { pids: targets } if app => format!(
+            "{head}: would run, quitting {}{}",
+            pids(targets),
+            either(" and opening it again")
         ),
         Outcome::WouldRun { pids: targets } => {
             format!("{head}: would run, signalling {}", pids(targets))

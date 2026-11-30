@@ -6,7 +6,7 @@ use ratatui::text::{Line as Text, Span};
 use crate::model::{Action, Bytes, Item, Kind, Protected};
 use crate::show::{self, dur, size};
 
-use super::state::{CHROME, Line, Mode, SMALL, State};
+use super::state::{CHROME, Line, Mode, SMALL, State, offered};
 use super::title::title;
 
 /// Below this width the columns no longer fit.
@@ -132,9 +132,10 @@ fn rows(state: &State, frame: &mut Frame, area: Rect) {
     }
 }
 
+/// A row with nothing to choose but keep is dimmed.
 fn row(state: &State, frame: &mut Frame, cols: &Columns, y: u16, item: &Item) {
     let info_only = item.kind == Kind::System;
-    let style = if info_only || item.protected.is_some() {
+    let style = if offered(item) == [Action::Keep] {
         DIM
     } else {
         Style::new()
@@ -142,10 +143,12 @@ fn row(state: &State, frame: &mut Frame, cols: &Columns, y: u16, item: &Item) {
     if !info_only {
         frame.render_widget(slot(state.choice(&item.id)), at(cols.slot, y));
     }
+    let closed = item.app.as_ref().is_some_and(|app| app.main.is_none());
     let note = match item.protected {
         _ if info_only => "",
         Some(Protected::CurrentSession) => "  current session",
         Some(Protected::NotOurs) => "  not ours",
+        None if closed => "  app not running",
         None => "",
     };
     let room = usize::from(cols.title.width).saturating_sub(note.len());

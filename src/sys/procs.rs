@@ -40,6 +40,23 @@ pub fn running(key: ProcKey) -> bool {
     kinfo(key.pid.0).is_some_and(|k| k.p_stat != SZOMB && start(&k) == key.start)
 }
 
+/// Our live processes and the executable each runs, without the rest a
+/// snapshot reads.
+pub fn executables() -> Vec<(ProcKey, PathBuf)> {
+    let uid = unsafe { libc::getuid() };
+    kinfo_all()
+        .iter()
+        .filter(|k| k.e_ucred_uid == uid && k.p_stat != SZOMB)
+        .filter_map(|k| {
+            let key = ProcKey {
+                pid: Pid(k.p_pid),
+                start: start(k),
+            };
+            Some((key, pid_path(k.p_pid)?))
+        })
+        .collect()
+}
+
 fn kinfo(pid: c_int) -> Option<KinfoProc> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
     let mut out = MaybeUninit::<KinfoProc>::zeroed();

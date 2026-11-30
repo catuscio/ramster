@@ -192,6 +192,7 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ItemId {
     Tree(ProcKey),
+    /// The bundle's name, or its path when another running bundle has the same name.
     App(String),
     Group(String),
 }
@@ -270,8 +271,19 @@ pub struct AgentMeta {
     pub title: Option<String>,
 }
 
+/// What quitting and reopening an app needs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AppMeta {
+    /// The outermost `.app` folder the item's processes run from.
+    pub bundle: PathBuf,
+    /// The member running from directly inside `<bundle>/Contents/MacOS/`,
+    /// the one quitting asks. `None` when only nested helpers or extensions
+    /// run, such as the widget of a closed app.
+    pub main: Option<ProcKey>,
+}
+
 /// `host`, `tty` and `cwd` describe the root of a process tree; app and
-/// group buckets have none.
+/// group buckets have none. Only app items have `app`.
 #[derive(Clone, Debug, Serialize)]
 pub struct Item {
     pub id: ItemId,
@@ -289,6 +301,7 @@ pub struct Item {
     pub protected: Option<Protected>,
     pub preselected: Action,
     pub agent: Option<AgentMeta>,
+    pub app: Option<AppMeta>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

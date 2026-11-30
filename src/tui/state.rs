@@ -80,19 +80,19 @@ pub struct Pending<'a> {
     pub result: Result<(usize, Bytes), Refusal>,
 }
 
-/// The actions a row can take: its kind's, as far as `act` has built them. A
-/// protected row can only keep.
+/// The actions a row can take: its kind's, as far as `act` runs them on it.
+/// A protected row can only keep.
 pub fn offered(item: &Item) -> Vec<Action> {
     if item.protected.is_some() {
         return vec![Action::Keep];
     }
-    let built = item
+    let runs = item
         .kind
         .actions()
         .iter()
         .copied()
-        .filter(|&a| act::built(a));
-    built.collect()
+        .filter(|&a| act::runs_on(item, a));
+    runs.collect()
 }
 
 /// `wanted` if the item can take it, else its preselected action, else keep.
@@ -562,6 +562,46 @@ mod tests {
         }
         assert_eq!(press(&mut s, &[KeyCode::Enter]), [Effect::None]);
         assert_eq!(s.mode, Mode::Browse, "nothing chosen, nothing to confirm");
+    }
+
+    #[test]
+    fn app_rows_cycle_restart_and_quit_unless_not_ours_or_not_running() {
+        let mut machine = procs();
+        let notes = machine.iter().find(|p| p.pid.0 == 510).unwrap().clone();
+        for (pid, path) in [
+            (
+                520,
+                "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+            ),
+            (
+                530,
+                "/Applications/Clock.app/Contents/PlugIns/W.appex/Contents/MacOS/W",
+            ),
+        ] {
+            let mut proc = notes.clone();
+            proc.pid = Pid(pid);
+            proc.path = Some(path.into());
+            let own = proc.own.as_mut().unwrap();
+            own.start = start(pid);
+            own.footprint = Bytes(300 * MB);
+            machine.push(proc);
+        }
+        let (snapshot, inventory) = listing(machine);
+        let mut s = State::new(snapshot, inventory, CHROME + 40);
+
+        go_to(&mut s, &app("Chat"));
+        let mut cycle = Vec::new();
+        for _ in 0..3 {
+            press(&mut s, &[KeyCode::Right]);
+            cycle.push(s.choice(&app("Chat")));
+        }
+        assert_eq!(cycle, [Action::Restart, Action::Quit, Action::Keep]);
+
+        for id in [app("Dock"), app("Clock")] {
+            go_to(&mut s, &id);
+            press(&mut s, &[KeyCode::Char(' '), KeyCode::Right, KeyCode::Left]);
+            assert_eq!(s.choice(&id), Action::Keep, "{id} offers nothing");
+        }
     }
 
     #[test]
