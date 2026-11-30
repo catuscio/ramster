@@ -6,7 +6,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::model::{Action, AgentStatus, Bytes, Item, Snapshot};
+use crate::model::{Action, AgentStatus, Bytes, Item, Snapshot, What};
 use crate::show::{self, dur};
 use crate::tab::Tab;
 use crate::title::{Parts, Role, title_parts};
@@ -208,16 +208,20 @@ pub fn cell(placed: &Placed, row: &Row, theme: Theme) -> Line<'static> {
     let spans = match placed.column.cell {
         Cell::Action => vec![slot(row.action, theme)],
         Cell::Title => title_cell(row, theme, width),
-        Cell::State => {
-            let status = item.agent.as_ref().and_then(|a| a.status.as_ref());
-            let style = match (status, item.idle_secs) {
-                (Some(AgentStatus::Busy), _) => theme.busy(),
-                (None, _) => theme.dim(),
-                (_, Some(idle)) => theme.warmth(idle),
-                (_, None) => theme.plain(),
-            };
-            vec![Span::styled(show::session(item), style)]
-        }
+        Cell::State => match &item.what {
+            What::AgentSession(session) => {
+                let status = session.agent.as_ref().and_then(|a| a.status.as_ref());
+                let style = match (status, session.idle_secs) {
+                    (Some(AgentStatus::Busy), _) => theme.busy(),
+                    (None, _) => theme.dim(),
+                    (_, Some(idle)) => theme.warmth(idle),
+                    (_, None) => theme.plain(),
+                };
+                vec![Span::styled(show::session(session), style)]
+            }
+            // Only the sessions' tab has this column.
+            _ => Vec::new(),
+        },
         Cell::Age => vec![Span::styled(
             dur(item.age_secs),
             theme.warmth(item.age_secs),

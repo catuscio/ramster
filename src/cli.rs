@@ -11,7 +11,7 @@ use crate::act::{Outcome, Request};
 use crate::agents::Transcripts;
 use crate::config::{self, Config};
 use crate::help::{self, Command};
-use crate::model::{Action, Inventory, Item, ItemId, ItemKey, Kind, Protected, total};
+use crate::model::{Action, Inventory, Item, ItemId, ItemKey, Kind, Protected, What, total};
 use crate::rules::{self, Pin, Rules};
 use crate::run::{self, Options};
 use crate::show::{self, dur, section};
@@ -255,8 +255,8 @@ pub fn emit(write: impl FnOnce(&mut io::StdoutLock) -> io::Result<()>) -> ExitCo
 fn render(inv: &Inventory) -> String {
     let mut out = header(inv);
     out.push('\n');
-    for items in inv.items.chunk_by(|a, b| a.kind == b.kind) {
-        let kind = items[0].kind;
+    for items in inv.items.chunk_by(|a, b| a.kind() == b.kind()) {
+        let kind = items[0].kind();
         let _ = writeln!(
             out,
             "\n{} ({})  {}",
@@ -315,21 +315,23 @@ fn header(inv: &Inventory) -> String {
 fn row(item: &Item) -> String {
     let (head, tail) = TITLE;
     let title = fit(&item.title, head, tail);
-    let detail = match item.kind {
-        Kind::AgentSession => format!("{:<8}  {title}", show::session(item)),
-        Kind::DevServer | Kind::Daemon | Kind::Other => {
+    let detail = match &item.what {
+        What::AgentSession(session) => format!("{:<8}  {title}", show::session(session)),
+        What::DevServer(dev) | What::Daemon(dev) | What::Other(dev) => {
             let ports: Vec<String> = item.ports.iter().map(|p| format!(":{p}")).collect();
             format!(
                 "{:<9} {:<8} age {:>4}  cpu {:>5}  {:<6}  {title}",
-                item.host.as_deref().unwrap_or("?"),
-                item.tty.as_deref().unwrap_or("-"),
+                dev.tree.host,
+                dev.tree.tty.as_deref().unwrap_or("-"),
                 dur(item.age_secs),
                 item.cpu_pct
                     .map_or_else(|| "?".to_owned(), |cpu| format!("{cpu:.1}")),
                 ports.join(","),
             )
         }
-        Kind::App | Kind::System => format!("{:>13}", show::processes(item.members.len())),
+        What::App(_) | What::System(_) => {
+            format!("{:>13}", show::processes(item.members.len()))
+        }
     };
     let preselected = match item.preselected {
         Action::Keep => String::new(),
@@ -337,13 +339,13 @@ fn row(item: &Item) -> String {
     };
     let current = match item.protected {
         Some(Protected::CurrentSession) => "  <- current session",
-        _ if item.launchd_job.is_some() => "  launchd job",
+        _ if item.tree().is_some_and(|tree| tree.launchd_job.is_some()) => "  launchd job",
         _ => "",
     };
     format!(
         "{:>6}  {preselected:<9}  {:<22}  {detail}{current}",
         item.footprint,
-        item.id.to_string(),
+        item.id().to_string(),
     )
 }
 
@@ -352,7 +354,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::fixture::{inventory, procs, snapshot, tree};
-    use crate::model::{Bytes, ItemKey, Leak};
+    use crate::model::{Bytes, DevKey, ItemKey, Leak};
     use crate::rules::Pin;
     use crate::units::{GIB, MB};
 
@@ -364,7 +366,13 @@ mod tests {
         let web = machine.iter_mut().find(|p| p.pid.0 == 200).unwrap();
         web.own.as_mut().unwrap().launchd = Some("com.example.web".into());
         let inventory = inventory(&snapshot(machine));
-        let line = |pid| row(inventory.items.iter().find(|i| i.id == tree(pid)).unwrap());
+        let line = |pid| {
+            row(inventory
+                .items
+                .iter()
+                .find(|i| i.id() == tree(pid))
+                .unwrap())
+        };
         assert!(
             line(200).ends_with("node ~/web/server.js  launchd job"),
             "{}",
@@ -391,10 +399,10 @@ mod tests {
 
     #[test]
     fn rule_takes_a_verb_and_keys_or_list() {
-        let dev = ItemKey::Dev {
+        let dev = ItemKey::Dev(DevKey {
             folder: "~/web".into(),
             command: "next dev --port 3000".into(),
-        };
+        });
         assert_eq!(
             RuleArgs::parse(&["keep", "app:Slack", "dev:~/web::next dev --port 3000"]),
             Ok(RuleArgs::Pin {

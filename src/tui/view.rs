@@ -3,7 +3,7 @@ use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::text::{Line as Text, Span};
 use ratatui::widgets::{Clear, Widget};
 
-use crate::model::{Action, Bytes, Host, Item, Kind, Protected, total};
+use crate::model::{Action, Bytes, Host, Item, Kind, Protected, What, total};
 use crate::rules::Pin;
 use crate::show;
 use crate::tab::Tab;
@@ -155,10 +155,10 @@ fn tab_bar(state: &State, theme: Theme) -> Text<'static> {
     for tab in Tab::ALL {
         let current = !filtering && tab == state.tab;
         let items = state.inventory.items.iter();
-        let held = total(items.filter(|i| Tab::of(i.kind) == tab));
+        let held = total(items.filter(|i| Tab::of(i.kind()) == tab));
         let count = chosen
             .iter()
-            .filter(|(i, _)| Tab::of(i.kind) == tab)
+            .filter(|(i, _)| Tab::of(i.kind()) == tab)
             .count();
         if !spans.is_empty() {
             spans.push(Span::styled("│", theme.dim()));
@@ -199,7 +199,7 @@ fn rows(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let cursor = state.cursor().and_then(|cursor| {
         lines
             .iter()
-            .position(|line| matches!(line, Line::Row(item) if &item.id == cursor))
+            .position(|line| matches!(line, Line::Row(item) if &item.id() == cursor))
     });
     if let Some(line) = cursor {
         top = top.min(line).max((line + 1).saturating_sub(height));
@@ -273,25 +273,27 @@ fn titles(tab: Tab, theme: Theme, frame: &mut Frame, area: Rect) {
 /// One row in its tab's columns. A row with nothing to choose but keep is
 /// dimmed.
 fn row(state: &State, theme: Theme, frame: &mut Frame, area: Rect, item: &Item, largest: Bytes) {
-    let closed = item.app.as_ref().is_some_and(|app| app.main.is_none());
+    let closed = matches!(&item.what, What::App(app) if app.main.is_none());
     let note = match (item.protected, state.pinned(item)) {
-        _ if item.kind == Kind::System => None,
+        _ if item.kind() == Kind::System => None,
         (Some(Protected::CurrentSession), _) => Some(("  current session", true)),
         (Some(Protected::NotOurs), _) => Some(("  not ours", true)),
         (None, Some(Pin::Keep)) => Some(("  keep always", false)),
         (None, Some(Pin::Clean)) => Some(("  clean always", false)),
         (None, None) if closed => Some(("  app not running", false)),
-        (None, None) if item.launchd_job.is_some() => Some(("  launchd job", false)),
+        (None, None) if item.tree().is_some_and(|tree| tree.launchd_job.is_some()) => {
+            Some(("  launchd job", false))
+        }
         (None, None) => None,
     };
     let row = Row {
         item,
         snapshot: &state.snapshot,
-        action: state.choice(&item.id),
+        action: state.choice(&item.id()),
         note,
         largest,
     };
-    for placed in place(Tab::of(item.kind), area) {
+    for placed in place(Tab::of(item.kind()), area) {
         put(
             frame,
             columns::cell(&placed, &row, theme),
@@ -516,7 +518,7 @@ mod tests {
     use ratatui::style::{Color, Modifier};
 
     use crate::held::Part;
-    use crate::model::{Bytes, ItemId, ItemKey, Sample};
+    use crate::model::{Bytes, DevKey, ItemId, ItemKey, Sample};
     use crate::rules::Pin;
     use crate::tab::Tab;
 
@@ -618,8 +620,8 @@ mod tests {
     /// Shows `id`'s tab, puts the cursor on it and presses Right `presses`
     /// times, failing if the tab or the row is never reached.
     fn choose(state: &mut State, id: &ItemId, presses: usize) {
-        let item = state.inventory.items.iter().find(|i| &i.id == id);
-        let tab = Tab::of(item.unwrap().kind);
+        let item = state.inventory.items.iter().find(|i| &i.id() == id);
+        let tab = Tab::of(item.unwrap().kind());
         for _ in 0..Tab::ALL.len() {
             if state.tab != tab {
                 press(state, KeyCode::Tab);
@@ -960,10 +962,10 @@ mod tests {
 
     #[test]
     fn the_confirmation_marks_rows_the_rules_chose_apart_from_hand_chosen_ones() {
-        let gradle = ItemKey::Dev {
+        let gradle = ItemKey::Dev(DevKey {
             folder: "~/.gradle/daemon/8.8".into(),
             command: "GradleDaemon 8.8".into(),
-        };
+        });
         let (snapshot, inventory) = listing(procs());
         let pins = rules(&[(&server_key(), Pin::Clean), (&gradle, Pin::Keep)]);
         let mut s = State::new(snapshot, inventory, pins, size(CHROME + 40));
@@ -1008,10 +1010,10 @@ mod tests {
 
     #[test]
     fn a_row_whose_key_is_on_a_list_says_which() {
-        let gradle = ItemKey::Dev {
+        let gradle = ItemKey::Dev(DevKey {
             folder: "~/.gradle/daemon/8.8".into(),
             command: "GradleDaemon 8.8".into(),
-        };
+        });
         let (snapshot, inventory) = listing(procs());
         let pins = rules(&[(&server_key(), Pin::Clean), (&gradle, Pin::Keep)]);
         let mut s = State::new(snapshot, inventory, pins, size(CHROME + 40));

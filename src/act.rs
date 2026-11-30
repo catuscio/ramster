@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::cmux::{Call, Cmux};
 use crate::inventory::{Tree, is_main_exe};
-use crate::model::{Action, AppMeta, Inventory, Item, ItemId, Pid, ProcKey, Protected, Snapshot};
+use crate::model::{
+    Action, App, Inventory, Item, ItemId, Pid, ProcKey, ProcTree, Protected, Snapshot, What,
+};
 use crate::sys::{self, Signal};
 
 const POLL: Duration = Duration::from_millis(500);
@@ -272,8 +274,8 @@ const fn method(action: Action) -> Method {
 pub fn runs_on(item: &Item, action: Action) -> bool {
     match method(action) {
         Method::Keep | Method::Signal | Method::Close => true,
-        Method::Hibernate => item.cmux.is_some(),
-        Method::Quit { .. } => item.app.as_ref().is_some_and(|app| app.main.is_some()),
+        Method::Hibernate => matches!(&item.what, What::AgentSession(s) if s.cmux.is_some()),
+        Method::Quit { .. } => matches!(&item.what, What::App(app) if app.main.is_some()),
     }
 }
 
@@ -283,7 +285,7 @@ impl Guard<'_> {
     /// through cmux while cmux runs.
     fn decide(&self, req: &Request) -> Result<Verdict, Refusal> {
         let item = self.resolve(&req.id)?;
-        if !item.kind.actions().contains(&req.action) {
+        if !item.kind().actions().contains(&req.action) {
             return Err(Refusal::NotAllowed);
         }
         let method = method(req.action);
@@ -293,27 +295,29 @@ impl Guard<'_> {
         if let Some(p) = item.protected {
             return Err(p.into());
         }
-        let tab = item.cmux.as_ref().zip(self.cmux.as_ref());
-        let run = |how, root: &ProcKey| -> Result<Verdict, Refusal> {
-            let targets = self.subtree(root.pid)?;
+        let run = |how, tree: &ProcTree| -> Result<Verdict, Refusal> {
+            let targets = self.subtree(tree.root.pid)?;
             Ok(Verdict::Run { how, targets })
         };
-        match (method, &item.id, &item.app, tab) {
-            (Method::Hibernate, ItemId::Tree(root), _, Some((tab, cmux))) => {
-                run(How::Cmux(cmux.hibernate(tab)), root)
+        match (method, &item.what) {
+            (Method::Hibernate, What::AgentSession(session)) => match (&session.cmux, &self.cmux) {
+                (Some(tab), Some(cmux)) => run(How::Cmux(cmux.hibernate(tab)), &session.tree),
+                _ => Err(Refusal::Unsupported),
+            },
+            (Method::Close, What::AgentSession(session)) => match (&session.cmux, &self.cmux) {
+                (Some(tab), Some(cmux)) => run(How::Cmux(cmux.close(tab)), &session.tree),
+                _ => run(How::Signal, &session.tree),
+            },
+            (Method::Signal, What::DevServer(dev) | What::Daemon(dev) | What::Other(dev)) => {
+                run(How::Signal, &dev.tree)
             }
-            (Method::Close, ItemId::Tree(root), _, Some((tab, cmux))) => {
-                run(How::Cmux(cmux.close(tab)), root)
-            }
-            (Method::Signal | Method::Close, ItemId::Tree(root), ..) => run(How::Signal, root),
             (
                 Method::Quit { reopen },
-                _,
-                Some(AppMeta {
+                What::App(App {
                     bundle,
                     main: Some(main),
+                    ..
                 }),
-                _,
             ) => Ok(Verdict::Run {
                 how: How::Quit {
                     main: *main,
@@ -326,7 +330,7 @@ impl Guard<'_> {
     }
 
     fn resolve(&self, id: &ItemId) -> Result<&Item, Refusal> {
-        if let Some(item) = self.inventory.items.iter().find(|i| &i.id == id) {
+        if let Some(item) = self.inventory.items.iter().find(|i| i.id() == *id) {
             return Ok(item);
         }
         let ItemId::Tree(key) = id else {
@@ -353,9 +357,7 @@ impl Guard<'_> {
             return false;
         };
         self.inventory.items.iter().any(|item| {
-            item.app
-                .as_ref()
-                .is_some_and(|app| app.bundle.file_stem() == Some(name.as_ref()))
+            matches!(&item.what, What::App(app) if app.bundle.file_stem() == Some(name.as_ref()))
         })
     }
 
@@ -584,8 +586,8 @@ mod tests {
     use crate::cmux::Cmux;
     use crate::fixture::{self, ME, key, spec, tree};
     use crate::model::{
-        Action, AppMeta, Bytes, CmuxTab, Inventory, Item, ItemId, Kind, Pid, Proc, ProcKey,
-        Protected, Snapshot, StartTime,
+        Action, App, Bytes, CmuxTab, Dev, Inventory, Item, ItemId, Kind, Pid, Proc, ProcKey,
+        Protected, Session, Snapshot, StartTime, What,
     };
     use crate::run::Run;
 
@@ -641,21 +643,40 @@ mod tests {
         fixture::snapshot(procs)
     }
 
-    /// An app item is Chat's processes, whatever its id says.
-    fn item(id: ItemId, kind: Kind, protected: Option<Protected>) -> Item {
-        let chat = kind == Kind::App;
+    /// An item of `kind`: a session outside cmux or a dev tree, rooted at
+    /// `pid`; for an app, Chat's processes, and for a system kind the group
+    /// zsh, whatever `pid` is.
+    fn item(kind: Kind, pid: i32, protected: Option<Protected>) -> Item {
+        let tree = fixture::root(key(pid));
+        let dev = || Dev {
+            tree: tree.clone(),
+            key: None,
+        };
+        let what = match kind {
+            Kind::AgentSession => What::AgentSession(Session {
+                tree: tree.clone(),
+                agent: None,
+                idle_secs: None,
+                cmux: None,
+            }),
+            Kind::DevServer => What::DevServer(dev()),
+            Kind::Daemon => What::Daemon(dev()),
+            Kind::Other => What::Other(dev()),
+            Kind::App => What::App(App {
+                id: "Chat".into(),
+                bundle: "/Applications/Chat.app".into(),
+                main: Some(key(500)),
+            }),
+            Kind::System => What::System("zsh".into()),
+        };
         Item {
             protected,
-            members: if chat {
+            members: if kind == Kind::App {
                 vec![key(500), key(501)]
             } else {
                 Vec::new()
             },
-            app: chat.then(|| AppMeta {
-                bundle: "/Applications/Chat.app".into(),
-                main: Some(key(500)),
-            }),
-            ..fixture::item(id, kind)
+            ..fixture::item(what)
         }
     }
 
@@ -672,21 +693,13 @@ mod tests {
     /// tree by itself.
     fn machine() -> Inventory {
         inventory(vec![
-            item(
-                tree(103),
-                Kind::AgentSession,
-                Some(Protected::CurrentSession),
-            ),
-            item(tree(100), Kind::Other, None),
-            item(tree(200), Kind::DevServer, None),
-            item(tree(300), Kind::AgentSession, None),
-            item(tree(400), Kind::Daemon, Some(Protected::NotOurs)),
-            item(ItemId::App("Chat".into()), Kind::App, None),
-            item(
-                ItemId::Group("zsh".into()),
-                Kind::System,
-                Some(Protected::NotOurs),
-            ),
+            item(Kind::AgentSession, 103, Some(Protected::CurrentSession)),
+            item(Kind::Other, 100, None),
+            item(Kind::DevServer, 200, None),
+            item(Kind::AgentSession, 300, None),
+            item(Kind::Daemon, 400, Some(Protected::NotOurs)),
+            item(Kind::App, 500, None),
+            item(Kind::System, 0, Some(Protected::NotOurs)),
         ])
     }
 
@@ -1024,7 +1037,7 @@ mod tests {
         let (_, inventory) = in_cmux(true);
         let session = |pid| {
             let id = tree(pid);
-            inventory.items.iter().find(|i| i.id == id).unwrap()
+            inventory.items.iter().find(|i| i.id() == id).unwrap()
         };
         assert!(runs_on(session(800), Action::Hibernate));
         assert!(!runs_on(session(300), Action::Hibernate));
@@ -1059,9 +1072,11 @@ mod tests {
     #[test]
     fn every_kind_and_action_follows_the_action_table() {
         for kind in Kind::ALL {
-            let inv = inventory(vec![item(tree(200), kind, None)]);
+            let item = item(kind, 200, None);
+            let id = item.id();
+            let inv = inventory(vec![item]);
             for action in Action::ALL {
-                let decision = decide(&inv, &[&format!("{}={action}", tree(200))]).remove(0);
+                let decision = decide(&inv, &[&format!("{id}={action}")]).remove(0);
                 assert_eq!(
                     decision != refused(Refusal::NotAllowed),
                     kind.actions().contains(&action),

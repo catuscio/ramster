@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::model::{
-    Action, AgentMeta, AgentStatus, AppMeta, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Leak,
-    OwnProc, Pid, Proc, ProcKey, Protected, Snapshot, Zone,
+    Action, AgentMeta, AgentStatus, App, Bytes, Dev, DevKey, Inventory, Item, Leak, OwnProc, Pid,
+    Proc, ProcKey, ProcTree, Protected, Session, Snapshot, What, Zone,
 };
 use crate::title::{basename, dev_command, fit, tilde};
 use crate::units::{DAY, GIB};
@@ -50,10 +50,10 @@ pub fn build(tree: &Tree, prev: Option<&Snapshot>, agents: &HashMap<Pid, AgentMe
     let mut items: Vec<Item> = units.iter().filter_map(|u| ctx.tree_item(u)).collect();
     items.extend(ctx.bucket_items(&loose));
     items.sort_by(|a, b| {
-        a.kind
-            .cmp(&b.kind)
+        a.kind()
+            .cmp(&b.kind())
             .then(b.footprint.cmp(&a.footprint))
-            .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
+            .then_with(|| a.id().to_string().cmp(&b.id().to_string()))
     });
 
     let my_uid = now.procs.get(&now.me).map(|p| p.uid);
@@ -390,78 +390,74 @@ impl Ctx<'_> {
             return None;
         }
         let ports = ports(&members);
-        let kind = if unit.claude || (own.tty.is_some() && is_codex(root)) {
-            Kind::AgentSession
-        } else if members.iter().any(|m| {
-            m.own
-                .args
-                .iter()
-                .any(|a| DAEMON_MARKERS.iter().any(|marker| a.contains(marker)))
-        }) {
-            Kind::Daemon
-        } else if ports.is_empty() {
-            Kind::Other
-        } else {
-            Kind::DevServer
+        let tree = ProcTree {
+            root: ProcKey {
+                pid: root.pid,
+                start: own.start,
+            },
+            host: self.tree.host_of(root.pid),
+            tty: own.tty.clone(),
+            cwd: own.cwd.clone(),
+            launchd_job: own.launchd.clone(),
         };
-        let agent = unit
-            .claude
-            .then(|| self.agents.get(&root.pid).cloned())
-            .flatten();
         let cwd = own.cwd.as_deref().map(|c| tilde(c, &self.now.home));
-        let key = match kind {
-            Kind::AgentSession => agent
-                .as_ref()
-                .and_then(|a| a.session_id.clone())
-                .filter(|id| !id.is_empty())
-                .map(ItemKey::Session),
-            _ => cwd
-                .clone()
-                .and_then(|folder| ItemKey::dev(folder, dev_command(&own.args))),
-        };
         let command = Some(command_line(&own.args, &self.now.home)).filter(|c| !c.is_empty());
-        let label = &self.tree.nodes[&root.pid].label;
-        let title = match kind {
-            Kind::AgentSession => agent
+        let (what, title) = if unit.claude || (own.tty.is_some() && is_codex(root)) {
+            let agent = unit
+                .claude
+                .then(|| self.agents.get(&root.pid).cloned())
+                .flatten();
+            let title = agent
                 .as_ref()
                 .and_then(|a| a.title.as_deref())
                 .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|t| !t.is_empty())
                 .or(cwd)
-                .or(command),
-            _ => command,
-        }
-        .unwrap_or_else(|| label.clone());
-        let idle_since = agent.as_ref().and_then(|a| {
-            a.last_message_at.or(a
-                .status_since
-                .filter(|_| a.status == Some(AgentStatus::Idle)))
-        });
+                .or(command);
+            let idle_since = agent.as_ref().and_then(|a| {
+                a.last_message_at.or(a
+                    .status_since
+                    .filter(|_| a.status == Some(AgentStatus::Idle)))
+            });
+            let session = Session {
+                tree,
+                agent,
+                idle_secs: idle_since.map(|t| self.taken_at.saturating_sub(t)),
+                cmux: own.cmux.clone(),
+            };
+            (What::AgentSession(session), title)
+        } else {
+            let dev = Dev {
+                tree,
+                key: cwd.and_then(|folder| DevKey::new(folder, dev_command(&own.args))),
+            };
+            let daemon = members.iter().any(|m| {
+                m.own
+                    .args
+                    .iter()
+                    .any(|a| DAEMON_MARKERS.iter().any(|marker| a.contains(marker)))
+            });
+            let what = if daemon {
+                What::Daemon(dev)
+            } else if ports.is_empty() {
+                What::Other(dev)
+            } else {
+                What::DevServer(dev)
+            };
+            (what, command)
+        };
         Some(Item {
-            id: ItemId::Tree(ProcKey {
-                pid: root.pid,
-                start: own.start,
-            }),
-            key,
-            kind,
-            title,
+            title: title.unwrap_or_else(|| self.tree.nodes[&root.pid].label.clone()),
             footprint: footprint(&members),
             members: keys(&members),
-            host: Some(self.tree.host_of(root.pid)),
-            tty: own.tty.clone(),
             age_secs: self.taken_at.saturating_sub(own.start.0),
-            idle_secs: idle_since.map(|t| self.taken_at.saturating_sub(t)),
             cpu_pct: self.cpu_pct(&members),
             ports,
-            cwd: own.cwd.clone(),
             protected: self
                 .touches_me(&members)
                 .then_some(Protected::CurrentSession),
             preselected: Action::Keep,
-            agent,
-            app: None,
-            cmux: own.cmux.clone().filter(|_| kind == Kind::AgentSession),
-            launchd_job: own.launchd.clone(),
+            what,
         })
     }
 
@@ -483,64 +479,42 @@ impl Ctx<'_> {
             *bundles_named.entry(name).or_default() += 1;
         }
         let apps = apps.into_iter().map(|((bundle, name), members)| {
-            let id = match bundles_named[name] {
-                1 => name.to_owned(),
-                _ => bundle.to_string_lossy().into_owned(),
-            };
-            let app = AppMeta {
+            let app = App {
+                id: match bundles_named[name] {
+                    1 => name.to_owned(),
+                    _ => bundle.to_string_lossy().into_owned(),
+                },
                 bundle: bundle.to_owned(),
                 main: self.main(bundle, &members),
             };
-            self.bucket(ItemId::App(id), name, &members, Some(app))
+            let theirs = SYSTEM_APPS.iter().any(|folder| bundle.starts_with(folder));
+            self.bucket(What::App(app), name, &members, theirs)
         });
         let groups = groups.into_iter().map(|(label, members)| {
-            self.bucket(ItemId::Group(label.to_owned()), label, &members, None)
+            self.bucket(What::System(label.to_owned()), label, &members, true)
         });
         apps.chain(groups).collect()
     }
 
-    /// An app bucket when `app` is given, else a system group. System groups
-    /// and apps in `SYSTEM_APPS` are not ours to end.
-    fn bucket(&self, id: ItemId, title: &str, members: &[Member], app: Option<AppMeta>) -> Item {
-        let theirs = app.as_ref().is_none_or(|app| {
-            SYSTEM_APPS
-                .iter()
-                .any(|folder| app.bundle.starts_with(folder))
-        });
+    /// An app or a system group, not ours to end when `theirs`: system
+    /// groups and apps in `SYSTEM_APPS`.
+    fn bucket(&self, what: What, title: &str, members: &[Member], theirs: bool) -> Item {
         let protected = if self.touches_me(members) {
             Some(Protected::CurrentSession)
         } else {
             theirs.then_some(Protected::NotOurs)
         };
         let oldest = members.iter().map(|m| m.own.start.0).min();
-        let key = match &id {
-            ItemId::App(id) => Some(ItemKey::App(id.clone())),
-            _ => None,
-        };
         Item {
-            id,
-            key,
-            kind: if app.is_some() {
-                Kind::App
-            } else {
-                Kind::System
-            },
             title: title.to_owned(),
             footprint: footprint(members),
             members: keys(members),
-            host: None,
-            tty: None,
             age_secs: oldest.map_or(0, |t| self.taken_at.saturating_sub(t)),
-            idle_secs: None,
             cpu_pct: self.cpu_pct(members),
             ports: ports(members),
-            cwd: None,
             protected,
             preselected: Action::Keep,
-            agent: None,
-            app,
-            cmux: None,
-            launchd_job: None,
+            what,
         }
     }
 
@@ -636,10 +610,14 @@ fn leak(now: &Snapshot, uptime_secs: u64) -> Option<Leak> {
 mod tests {
     use std::collections::HashMap;
 
-    use crate::fixture::{self, NOW, key, procs, server_key, snapshot, spec, start, tree};
+    use std::path::PathBuf;
+
+    use crate::fixture::{
+        self, NOW, as_app, as_session, key, procs, server_key, snapshot, spec, start, tree,
+    };
     use crate::model::{
-        AgentMeta, AgentStatus, AppMeta, Bytes, CmuxTab, Inventory, Item, ItemId, ItemKey, Kind,
-        Pid, Proc, Protected, Snapshot, StartTime, Zone,
+        AgentMeta, AgentStatus, Bytes, CmuxTab, Inventory, Item, ItemId, ItemKey, Kind, Pid, Proc,
+        Protected, Snapshot, StartTime, Zone,
     };
 
     use crate::units::{GIB, HOUR, MB};
@@ -650,7 +628,7 @@ mod tests {
         let id: ItemId = id.parse().unwrap();
         inv.items
             .iter()
-            .find(|i| i.id == id)
+            .find(|i| i.id() == id)
             .unwrap_or_else(|| panic!("no item {id}"))
     }
 
@@ -717,14 +695,14 @@ mod tests {
         let id = |pid| tree(pid).to_string();
 
         let session = item(&inv, &id(703));
-        assert_eq!(session.key, Some(ItemKey::Session("s-new".into())));
-        assert_eq!(session.kind, Kind::AgentSession);
+        assert_eq!(session.key(), Some(ItemKey::Session("s-new".into())));
+        assert_eq!(session.kind(), Kind::AgentSession);
         assert_eq!(pids(session), [703, 704]);
         assert_eq!(session.footprint, Bytes((500 + 200) * MB));
         assert_eq!(session.title, "Fix the build");
-        assert_eq!(session.idle_secs, Some(HOUR));
-        assert_eq!(session.agent, Some(session_meta));
-        assert_eq!(session.host.as_deref(), Some("Term"));
+        assert_eq!(as_session(session).idle_secs, Some(HOUR));
+        assert_eq!(as_session(session).agent, Some(session_meta));
+        assert_eq!(session.tree().map(|t| t.host.as_str()), Some("Term"));
         assert_eq!(session.protected, None);
 
         let current = item(&inv, &id(103));
@@ -732,40 +710,37 @@ mod tests {
         assert_eq!(current.protected, Some(Protected::CurrentSession));
 
         let codex = item(&inv, &id(800));
-        assert_eq!(codex.kind, Kind::AgentSession);
+        assert_eq!(codex.kind(), Kind::AgentSession);
         assert_eq!(pids(codex), [800, 802]);
         assert_eq!(codex.title, "~/other");
-        assert_eq!(codex.key, None, "no session id known");
-        assert_eq!(codex.idle_secs, None);
+        assert_eq!(codex.key(), None, "no session id known");
+        assert_eq!(as_session(codex).idle_secs, None);
         assert_eq!(codex.protected, None);
 
         let server = item(&inv, &id(200));
-        assert_eq!(server.kind, Kind::DevServer);
+        assert_eq!(server.kind(), Kind::DevServer);
         assert_eq!(pids(server), [200, 201]);
         assert_eq!(server.ports, [3000]);
-        assert_eq!(server.host.as_deref(), Some("launchd"));
+        assert_eq!(server.tree().map(|t| t.host.as_str()), Some("launchd"));
         assert_eq!(server.title, "node ~/web/server.js");
-        assert_eq!(server.key, Some(server_key()));
+        assert_eq!(server.key(), Some(server_key()));
         let folderless = item(&inv, &id(210));
-        assert_eq!(folderless.kind, Kind::DevServer);
-        assert_eq!(folderless.key, None, "no working folder known");
+        assert_eq!(folderless.kind(), Kind::DevServer);
+        assert_eq!(folderless.key(), None, "no working folder known");
 
         let gradle = item(&inv, &id(400));
-        assert_eq!(gradle.kind, Kind::Daemon);
+        assert_eq!(gradle.kind(), Kind::Daemon);
         assert_eq!(pids(gradle), [400]);
 
         let chat = item(&inv, "app:Chat");
-        assert_eq!(chat.key, Some(ItemKey::App("Chat".into())));
-        assert_eq!(chat.kind, Kind::App);
+        assert_eq!(chat.key(), Some(ItemKey::App("Chat".into())));
+        assert_eq!(chat.kind(), Kind::App);
         assert_eq!(pids(chat), [500, 501]);
         assert_eq!(chat.footprint, Bytes(650 * MB));
         assert_eq!(chat.protected, None);
         assert_eq!(
-            chat.app,
-            Some(AppMeta {
-                bundle: "/Applications/Chat.app".into(),
-                main: Some(key(500)),
-            }),
+            (&as_app(chat).bundle, as_app(chat).main),
+            (&PathBuf::from("/Applications/Chat.app"), Some(key(500))),
             "the outer bundle, not the helper's"
         );
 
@@ -774,11 +749,11 @@ mod tests {
         assert_eq!(terminal.protected, Some(Protected::CurrentSession));
 
         let shells = item(&inv, "group:zsh");
-        assert_eq!(shells.kind, Kind::System);
+        assert_eq!(shells.kind(), Kind::System);
         assert_eq!(pids(shells), [102, 301, 702, 801]);
         let agent = item(&inv, "group:smallagent");
-        assert_eq!((shells.key.as_ref(), agent.key.as_ref()), (None, None));
-        assert_eq!(agent.kind, Kind::System);
+        assert_eq!((shells.key().as_ref(), agent.key().as_ref()), (None, None));
+        assert_eq!(agent.kind(), Kind::System);
         assert_eq!(agent.protected, Some(Protected::NotOurs));
 
         assert_eq!(inv.other_users_procs, 3);
@@ -793,12 +768,16 @@ mod tests {
         expected.sort();
         assert_eq!(listed, expected, "every own process in exactly one item");
 
-        let order: Vec<(Kind, u64)> = inv.items.iter().map(|i| (i.kind, i.footprint.0)).collect();
+        let order: Vec<(Kind, u64)> = inv
+            .items
+            .iter()
+            .map(|i| (i.kind(), i.footprint.0))
+            .collect();
         let mut sorted = order.clone();
         sorted.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         assert_eq!(order, sorted);
-        assert_eq!(inv.items[0].kind, Kind::AgentSession);
-        assert_eq!(inv.items.last().unwrap().kind, Kind::System);
+        assert_eq!(inv.items[0].kind(), Kind::AgentSession);
+        assert_eq!(inv.items.last().unwrap().kind(), Kind::System);
     }
 
     #[test]
@@ -850,17 +829,15 @@ mod tests {
         let inv = fixture::inventory(&snapshot(procs));
         let app = |id: &str| {
             let item = item(&inv, id);
-            assert_eq!(item.kind, Kind::App, "{id}");
+            assert_eq!(item.kind(), Kind::App, "{id}");
+            let app = as_app(item);
             (
                 item.title.as_str(),
                 item.protected,
-                item.app.clone().unwrap(),
+                (app.bundle.clone(), app.main),
             )
         };
-        let meta = |bundle: &str, main: Option<i32>| AppMeta {
-            bundle: bundle.into(),
-            main: main.map(key),
-        };
+        let meta = |bundle: &str, main: Option<i32>| (PathBuf::from(bundle), main.map(key));
 
         assert_eq!(
             app("app:Dock"),
@@ -897,7 +874,7 @@ mod tests {
             "two bundles named Foo: each goes by its folder"
         );
         assert_eq!(
-            item(&inv, "app:/Applications/Foo.app").key,
+            item(&inv, "app:/Applications/Foo.app").key(),
             Some(ItemKey::App("/Applications/Foo.app".into())),
             "an app's key is the text of its id"
         );
@@ -905,7 +882,7 @@ mod tests {
             app("app:/home/u/Applications/Foo.app").2,
             meta("/home/u/Applications/Foo.app", Some(921))
         );
-        assert!(!inv.items.iter().any(|i| i.id.to_string() == "app:Foo"));
+        assert!(!inv.items.iter().any(|i| i.id().to_string() == "app:Foo"));
         assert_eq!(
             app("app:Clock"),
             ("Clock", None, meta("/Applications/Clock.app", None)),
@@ -930,7 +907,7 @@ mod tests {
         };
         let key_of = |snap: &Snapshot, pid: i32| {
             let inv = fixture::inventory(snap);
-            item(&inv, &tree(pid).to_string()).key.clone()
+            item(&inv, &tree(pid).to_string()).key().clone()
         };
         let server = key_of(&snapshot(procs()), 200);
         assert_eq!(
@@ -984,7 +961,7 @@ mod tests {
         )]);
         let inv = build(&Tree::new(&now), None, &agents);
         let session = item(&inv, &tree(103).to_string());
-        assert_eq!(session.idle_secs, Some(50));
+        assert_eq!(as_session(session).idle_secs, Some(50));
         assert_eq!(session.title, "~/proj");
 
         let busy = HashMap::from([(
@@ -996,7 +973,10 @@ mod tests {
             },
         )]);
         let inv = build(&Tree::new(&now), None, &busy);
-        assert_eq!(item(&inv, &tree(103).to_string()).idle_secs, None);
+        assert_eq!(
+            as_session(item(&inv, &tree(103).to_string())).idle_secs,
+            None
+        );
     }
 
     #[test]
@@ -1018,7 +998,7 @@ mod tests {
             .map(Proc::from),
         );
         let inv = fixture::inventory(&snapshot(procs));
-        let tab = |pid| item(&inv, &tree(pid).to_string()).cmux.clone();
+        let tab = |pid| as_session(item(&inv, &tree(pid).to_string())).cmux.clone();
         assert_eq!(
             tab(800),
             Some(CmuxTab {
@@ -1027,12 +1007,13 @@ mod tests {
             })
         );
         assert_eq!(tab(300), None, "a session outside cmux");
-        assert_eq!(tab(810), None, "only sessions carry their tab");
-        let json = serde_json::to_value(item(&inv, &tree(800).to_string())).unwrap();
+        let json = |pid| serde_json::to_value(item(&inv, &tree(pid).to_string())).unwrap();
         assert_eq!(
-            json["cmux"],
+            json(800)["cmux"],
             serde_json::json!({"surface": "S-801", "workspace": "W-1"})
         );
+        assert_eq!(json(300)["cmux"], serde_json::Value::Null);
+        assert_eq!(json(810).get("cmux"), None, "only sessions carry their tab");
     }
 
     /// A server a launchd job runs, here through a shell, is a launchd job
@@ -1053,18 +1034,32 @@ mod tests {
         );
         let inv = fixture::inventory(&snapshot(procs));
         let job = item(&inv, &tree(821).to_string());
-        assert_eq!(job.kind, Kind::DevServer);
-        assert_eq!(job.launchd_job.as_deref(), Some("com.example.serve"));
+        assert_eq!(job.kind(), Kind::DevServer);
+        let tree_of = |item: &Item| item.tree().cloned().unwrap();
+        assert_eq!(
+            tree_of(job).launchd_job.as_deref(),
+            Some("com.example.serve")
+        );
         let orphan = item(&inv, &tree(200).to_string());
         assert_eq!(
-            (orphan.kind, orphan.tty.as_deref()),
+            (orphan.kind(), tree_of(orphan).tty),
             (Kind::DevServer, None)
         );
-        assert_eq!(orphan.launchd_job, None, "no terminal, and no job either");
-        let json = |id: &str| serde_json::to_value(item(&inv, id)).unwrap()["launchd_job"].clone();
-        assert_eq!(json(&tree(821).to_string()), "com.example.serve");
-        assert_eq!(json(&tree(200).to_string()), serde_json::Value::Null);
-        assert_eq!(json("app:Chat"), serde_json::Value::Null);
+        assert_eq!(
+            tree_of(orphan).launchd_job,
+            None,
+            "no terminal, and no job either"
+        );
+        let json = |id: &str| {
+            let item = serde_json::to_value(item(&inv, id)).unwrap();
+            item.get("launchd_job").cloned()
+        };
+        assert_eq!(
+            json(&tree(821).to_string()),
+            Some("com.example.serve".into())
+        );
+        assert_eq!(json(&tree(200).to_string()), Some(serde_json::Value::Null));
+        assert_eq!(json("app:Chat"), None, "an app is no process tree");
     }
 
     #[test]
@@ -1142,10 +1137,13 @@ mod tests {
     #[test]
     fn item_ids_round_trip_through_text() {
         for item in fixture::inventory(&snapshot(procs())).items {
-            assert_eq!(item.id.to_string().parse::<ItemId>(), Ok(item.id.clone()));
+            assert_eq!(
+                item.id().to_string().parse::<ItemId>(),
+                Ok(item.id().clone())
+            );
             assert_eq!(
                 serde_json::to_value(&item).unwrap()["id"],
-                item.id.to_string()
+                item.id().to_string()
             );
         }
         assert_eq!(

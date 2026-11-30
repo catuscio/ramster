@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{CmuxTab, Inventory};
+use crate::model::{CmuxTab, Inventory, What};
 
 /// Where the tool sits in a cmux bundle.
 const TOOL: &str = "Contents/Resources/bin/cmux";
@@ -37,10 +37,12 @@ impl Cmux {
     /// The cmux app running among `inventory`'s apps: a bundle named
     /// `cmux.app` with its app process up.
     pub fn running(inventory: &Inventory) -> Option<Cmux> {
-        inventory.items.iter().find_map(|item| {
-            let app = item.app.as_ref().filter(|app| app.main.is_some())?;
-            let named = app.bundle.file_name()? == "cmux.app";
-            named.then(|| Cmux(app.bundle.clone()))
+        inventory.items.iter().find_map(|item| match &item.what {
+            What::App(app) if app.main.is_some() => {
+                let named = app.bundle.file_name()? == "cmux.app";
+                named.then(|| Cmux(app.bundle.clone()))
+            }
+            _ => None,
         })
     }
 

@@ -223,8 +223,8 @@ impl Holders {
             .items
             .iter()
             .flat_map(|item| {
-                let part = Part::Tab(Tab::of(item.kind));
-                let chosen = chosen(&item.id);
+                let part = Part::Tab(Tab::of(item.kind()));
+                let chosen = chosen(&item.id());
                 item.members.iter().filter_map(move |key| {
                     let own = snapshot.procs.get(&key.pid)?.own.as_ref()?;
                     (own.start == key.start).then_some((
@@ -304,8 +304,8 @@ mod tests {
     }
 
     fn server(inventory: &Inventory) -> ItemId {
-        let found = inventory.items.iter().find(|i| i.kind == Kind::DevServer);
-        found.unwrap().id.clone()
+        let found = inventory.items.iter().find(|i| i.kind() == Kind::DevServer);
+        found.unwrap().id().clone()
     }
 
     /// Chooses the row `id` and no other.
@@ -318,7 +318,7 @@ mod tests {
     }
 
     fn footprints(inventory: &Inventory, tab: Tab) -> u64 {
-        let items = inventory.items.iter().filter(|i| Tab::of(i.kind) == tab);
+        let items = inventory.items.iter().filter(|i| Tab::of(i.kind()) == tab);
         items.map(|i| i.footprint.0).sum()
     }
 

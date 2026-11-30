@@ -216,7 +216,7 @@ pub fn offered(item: &Item) -> Vec<Action> {
         return vec![Action::Keep];
     }
     let runs = item
-        .kind
+        .kind()
         .actions()
         .iter()
         .copied()
@@ -237,9 +237,9 @@ fn choose(item: &Item, kept: Option<Choice>) -> Choice {
         })
 }
 
-fn selectable<'a>(line: &Line<'a>) -> Option<&'a ItemId> {
+fn selectable(line: &Line) -> Option<ItemId> {
     match line {
-        Line::Row(item) if item.kind != Kind::System => Some(&item.id),
+        Line::Row(item) if item.kind() != Kind::System => Some(item.id()),
         _ => None,
     }
 }
@@ -249,7 +249,7 @@ fn selectable_rows(lines: &[Line]) -> Vec<(usize, ItemId)> {
     lines
         .iter()
         .enumerate()
-        .filter_map(|(at, line)| Some((at, selectable(line)?.clone())))
+        .filter_map(|(at, line)| Some((at, selectable(line)?)))
         .collect()
 }
 
@@ -328,7 +328,7 @@ impl State {
 
     /// The list `item`'s key is on, if it has a key and the key is on one.
     pub fn pinned(&self, item: &Item) -> Option<Pin> {
-        item.key.as_ref().and_then(|key| self.rules.pin(key))
+        item.key().and_then(|key| self.rules.pin(&key))
     }
 
     /// Whether the list shows the filter's matches from every tab, while it
@@ -398,21 +398,21 @@ impl State {
     fn lines_in(&self, view: View) -> Vec<Line<'_>> {
         let needle = self.filter.to_lowercase();
         let lists = |item: &Item| match view {
-            View::Tab(tab) => Tab::of(item.kind) == tab,
+            View::Tab(tab) => Tab::of(item.kind()) == tab,
             View::Found => self.matches(item, &needle),
         };
         let mut lines = Vec::new();
-        for items in self.inventory.items.chunk_by(|a, b| a.kind == b.kind) {
+        for items in self.inventory.items.chunk_by(|a, b| a.kind() == b.kind()) {
             let shown: Vec<&Item> = items.iter().filter(|i| lists(i)).collect();
             if shown.is_empty() {
                 continue;
             }
             lines.push(Line::Section {
-                kind: items[0].kind,
+                kind: items[0].kind(),
                 total: total(items),
             });
             if view == View::Found {
-                lines.push(Line::Titles(Tab::of(items[0].kind)));
+                lines.push(Line::Titles(Tab::of(items[0].kind())));
             }
             let (hidden, rows): (Vec<&Item>, Vec<&Item>) =
                 shown.into_iter().partition(|i| self.hides(i));
@@ -432,7 +432,7 @@ impl State {
         self.inventory
             .items
             .iter()
-            .filter_map(|item| Some((item, *self.choices.get(&item.id)?)))
+            .filter_map(|item| Some((item, *self.choices.get(&item.id())?)))
             .filter(|(_, choice)| choice.action != Action::Keep)
             .collect()
     }
@@ -442,7 +442,7 @@ impl State {
         let requests: Vec<Request> = chosen
             .iter()
             .map(|(item, choice)| Request {
-                id: item.id.clone(),
+                id: item.id(),
                 action: choice.action,
             })
             .collect();
@@ -451,7 +451,7 @@ impl State {
             .into_iter()
             .zip(decisions)
             .map(|((item, choice), decision)| Pending {
-                id: item.id.clone(),
+                id: item.id(),
                 title: title(item, &self.snapshot).into_owned(),
                 action: choice.action,
                 by: choice.by,
@@ -472,7 +472,7 @@ impl State {
             || [
                 title(item, &self.snapshot).as_ref(),
                 item.title.as_str(),
-                &item.id.to_string(),
+                &item.id().to_string(),
             ]
             .iter()
             .any(|text| text.to_lowercase().contains(needle))
@@ -482,7 +482,7 @@ impl State {
         self.filter.is_empty()
             && !self.show_small
             && item.footprint < SMALL
-            && self.choice(&item.id) == Action::Keep
+            && self.choice(&item.id()) == Action::Keep
     }
 
     fn key(&mut self, key: KeyEvent) -> Effect {
@@ -578,7 +578,7 @@ impl State {
 
     fn cursor_item(&self) -> Option<&Item> {
         let cursor = self.cursor()?;
-        self.inventory.items.iter().find(|i| &i.id == cursor)
+        self.inventory.items.iter().find(|i| &i.id() == cursor)
     }
 
     /// Between keep and the first other action the row can take.
@@ -586,7 +586,7 @@ impl State {
         let Some(item) = self.cursor_item() else {
             return;
         };
-        let next = if self.choice(&item.id) == Action::Keep {
+        let next = if self.choice(&item.id()) == Action::Keep {
             offered(item).into_iter().find(|&a| a != Action::Keep)
         } else {
             Some(Action::Keep)
@@ -603,7 +603,7 @@ impl State {
         let offered = offered(item);
         let at = offered
             .iter()
-            .position(|&a| a == self.choice(&item.id))
+            .position(|&a| a == self.choice(&item.id()))
             .unwrap_or(0);
         let step = if forward { 1 } else { offered.len() - 1 };
         self.choose_by_hand(offered[(at + step) % offered.len()]);
@@ -620,15 +620,15 @@ impl State {
     /// is there already. Every row with that key then takes what the rules
     /// now preselect, even one chosen by hand. A row with no key ignores it.
     fn pin(&mut self, pin: Pin) -> Effect {
-        let Some(key) = self.cursor_item().and_then(|item| item.key.clone()) else {
+        let Some(key) = self.cursor_item().and_then(|item| item.key()) else {
             return Effect::None;
         };
         let next = (self.rules.pin(&key) != Some(pin)).then_some(pin);
         self.rules.set_pin(key.clone(), next);
         rules::preselect(&mut self.inventory.items, &self.rules);
         for item in &self.inventory.items {
-            if item.key.as_ref() == Some(&key) {
-                self.choices.insert(item.id.clone(), choose(item, None));
+            if item.key().as_ref() == Some(&key) {
+                self.choices.insert(item.id(), choose(item, None));
             }
         }
         Effect::Pin(key, next)
@@ -693,8 +693,8 @@ impl State {
             .items
             .iter()
             .map(|item| {
-                let kept = self.choices.get(&item.id).copied();
-                (item.id.clone(), choose(item, kept))
+                let kept = self.choices.get(&item.id()).copied();
+                (item.id(), choose(item, kept))
             })
             .collect()
     }
@@ -757,7 +757,7 @@ mod tests {
     use crate::act::Request;
     use crate::fixture::{listing, procs, server_key, spec, start, tree};
     use crate::held::Window;
-    use crate::model::{Action, Bytes, CmuxTab, ItemId, ItemKey, Kind, Pid, Proc};
+    use crate::model::{Action, Bytes, CmuxTab, DevKey, ItemId, ItemKey, Kind, Pid, Proc};
     use crate::rules::Pin;
     use crate::tab::Tab;
 
@@ -784,8 +784,8 @@ mod tests {
 
     /// The tab `Tab::of` gives the item `id`.
     fn tab_of(state: &State, id: &ItemId) -> Tab {
-        let item = state.inventory.items.iter().find(|i| &i.id == id);
-        Tab::of(item.unwrap().kind)
+        let item = state.inventory.items.iter().find(|i| &i.id() == id);
+        Tab::of(item.unwrap().kind())
     }
 
     /// Turns to `tab` with the Tab key, failing if it never gets there.
@@ -819,7 +819,7 @@ mod tests {
             .lines()
             .iter()
             .filter_map(|line| match line {
-                Line::Row(item) => Some(item.id.clone()),
+                Line::Row(item) => Some(item.id().clone()),
                 _ => None,
             })
             .collect()
@@ -1008,8 +1008,8 @@ mod tests {
                 .inventory
                 .items
                 .iter()
-                .filter(|i| Tab::of(i.kind) == tab)
-                .map(|i| i.id.clone())
+                .filter(|i| Tab::of(i.kind()) == tab)
+                .map(|i| i.id().clone())
                 .collect();
             assert_eq!(shown(&s), held, "{tab:?} shows what Tab::of gives it");
         }
@@ -1113,7 +1113,7 @@ mod tests {
     fn the_first_tab_is_sessions_or_else_the_first_with_a_selectable_row() {
         let start = |keep: fn(Tab) -> bool| {
             let (snapshot, mut inventory) = listing(procs());
-            inventory.items.retain(|i| keep(Tab::of(i.kind)));
+            inventory.items.retain(|i| keep(Tab::of(i.kind())));
             State::new(snapshot, inventory, rules(&[]), size(CHROME + 40))
         };
         assert_eq!(start(|_| true).tab, Tab::Sessions);
@@ -1318,9 +1318,11 @@ mod tests {
         own.start = start(470);
         own.cwd = Some("/home/u/mail".into());
         grown.push(newcomer);
-        let dev = |folder: &str, command: &str| ItemKey::Dev {
-            folder: folder.into(),
-            command: command.into(),
+        let dev = |folder: &str, command: &str| {
+            ItemKey::Dev(DevKey {
+                folder: folder.into(),
+                command: command.into(),
+            })
         };
         s.rules = rules(&[
             (&dev("~/.gradle/daemon/8.8", "GradleDaemon 8.8"), Pin::Clean),
@@ -1469,8 +1471,8 @@ mod tests {
     fn a_row_without_a_key_ignores_k_and_c() {
         let mut s = tall();
         go_to(&mut s, &tree(460));
-        let worker = s.inventory.items.iter().find(|i| i.id == tree(460));
-        assert_eq!(worker.unwrap().key, None, "no working folder, no key");
+        let worker = s.inventory.items.iter().find(|i| i.id() == tree(460));
+        assert_eq!(worker.unwrap().key(), None, "no working folder, no key");
         press(&mut s, &[KeyCode::Char(' ')]);
         assert_eq!(
             press(&mut s, &[KeyCode::Char('K'), KeyCode::Char('C')]),
@@ -1696,7 +1698,7 @@ mod tests {
             let line = s
                 .lines()
                 .iter()
-                .position(|l| matches!(l, Line::Row(i) if Some(&i.id) == s.cursor()))
+                .position(|l| matches!(l, Line::Row(i) if Some(&i.id()) == s.cursor()))
                 .unwrap();
             (s.scroll()..s.scroll() + s.height()).contains(&line)
         };

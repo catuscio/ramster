@@ -1,7 +1,7 @@
 //! Text that both the CLI and the TUI print.
 
 use crate::act::Outcome;
-use crate::model::{Action, AgentStatus, Bytes, Inventory, Item, ItemId, Kind, Leak, Pid};
+use crate::model::{Action, AgentStatus, Bytes, Inventory, ItemId, Kind, Leak, Pid, Session};
 use crate::units::{DAY, HOUR, MINUTE};
 
 /// What both headers say about memory: RAM used of all of it, wired, the
@@ -40,10 +40,10 @@ pub fn section(kind: Kind) -> &'static str {
 /// An agent session's status with how long it has been idle: `busy`,
 /// `idle 5h`, or `? 6d` when the status is unknown. The time is left out
 /// when it is unknown too.
-pub fn session(item: &Item) -> String {
-    let status = item.agent.as_ref().and_then(|a| a.status.as_ref());
+pub fn session(session: &Session) -> String {
+    let status = session.agent.as_ref().and_then(|a| a.status.as_ref());
     let text = status.map_or_else(|| "?".to_owned(), ToString::to_string);
-    match item.idle_secs {
+    match session.idle_secs {
         Some(secs) if status != Some(&AgentStatus::Busy) => format!("{text} {}", dur(secs)),
         _ => text,
     }

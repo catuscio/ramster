@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use crate::inventory::{Tree, build};
 use crate::model::{
-    Action, AgentMeta, AgentStatus, Bytes, CmuxTab, Host, Inventory, Item, ItemId, ItemKey, Kind,
-    OwnProc, Pid, Proc, ProcKey, Snapshot, StartTime,
+    Action, AgentMeta, AgentStatus, App, Bytes, CmuxTab, Dev, DevKey, Host, Inventory, Item,
+    ItemId, ItemKey, OwnProc, Pid, Proc, ProcKey, ProcTree, Session, Snapshot, StartTime, What,
 };
 use crate::title::basename;
 use crate::units::{DAY, GIB, MB};
@@ -315,34 +315,63 @@ pub fn inventory(snapshot: &Snapshot) -> Inventory {
 
 /// The key `inventory` gives the dev server 200.
 pub fn server_key() -> ItemKey {
-    ItemKey::Dev {
+    ItemKey::Dev(DevKey {
         folder: "~/web".into(),
         command: "server.js".into(),
-    }
+    })
 }
 
-/// An item with nothing known but its id and kind: no key, title, members
-/// or measures, unprotected, and preselected to keep.
-pub fn item(id: ItemId, kind: Kind) -> Item {
+/// An item that is `what` and nothing more: no title, members or
+/// measures, unprotected, and preselected to keep.
+pub fn item(what: What) -> Item {
     Item {
-        id,
-        key: None,
-        kind,
         title: String::new(),
         footprint: Bytes(0),
         members: Vec::new(),
-        host: None,
-        tty: None,
         age_secs: 0,
-        idle_secs: None,
         cpu_pct: None,
         ports: Vec::new(),
-        cwd: None,
         protected: None,
         preselected: Action::Keep,
-        agent: None,
-        app: None,
-        cmux: None,
+        what,
+    }
+}
+
+/// The tree rooted at `root`, with no host, terminal, folder or launchd
+/// job known.
+pub fn root(root: ProcKey) -> ProcTree {
+    ProcTree {
+        root,
+        host: String::new(),
+        tty: None,
+        cwd: None,
         launchd_job: None,
+    }
+}
+
+/// The session `item` is; any other kind fails the test.
+pub fn as_session(item: &Item) -> &Session {
+    match &item.what {
+        What::AgentSession(session) => session,
+        _ => panic!("{} is not a session", item.id()),
+    }
+}
+
+/// The app `item` is; any other kind fails the test.
+pub fn as_app(item: &Item) -> &App {
+    match &item.what {
+        What::App(app) => app,
+        _ => panic!("{} is not an app", item.id()),
+    }
+}
+
+/// The process tree `item` is; an app or a group fails the test.
+pub fn tree_mut(item: &mut Item) -> &mut ProcTree {
+    match &mut item.what {
+        What::AgentSession(Session { tree, .. })
+        | What::DevServer(Dev { tree, .. })
+        | What::Daemon(Dev { tree, .. })
+        | What::Other(Dev { tree, .. }) => tree,
+        What::App(_) | What::System(_) => panic!("not a process tree"),
     }
 }

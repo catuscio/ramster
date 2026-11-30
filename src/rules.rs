@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::act;
-use crate::model::{Action, Item, ItemKey, Kind};
+use crate::model::{Action, Item, ItemKey, Kind, What};
 use crate::units::{DAY, GIB, HOUR};
 
 /// The list a key is on.
@@ -90,31 +90,33 @@ fn wanted(item: &Item, rules: &Rules) -> &'static [Action] {
     if item.protected.is_some() {
         return &[];
     }
-    match item.key.as_ref().and_then(|key| rules.pin(key)) {
+    let kind = item.kind();
+    match item.key().and_then(|key| rules.pin(&key)) {
         Some(Pin::Keep) => return &[],
-        Some(Pin::Clean) => return clean_up(item.kind),
+        Some(Pin::Clean) => return clean_up(kind),
         None => {}
     }
-    let over = match item.kind {
+    let over = match &item.what {
         // A launchd job has no terminal by design, and launchd starts and
         // stops it: what these thresholds look for is a process left behind.
-        Kind::Daemon | Kind::DevServer if item.launchd_job.is_some() => false,
-        Kind::Daemon => item
+        What::Daemon(dev) | What::DevServer(dev) if dev.tree.launchd_job.is_some() => false,
+        What::Daemon(_) => item
             .cpu_pct
             .is_some_and(|cpu| f64::from(cpu) < rules.daemon_max_cpu_pct),
-        Kind::DevServer => {
-            item.tty.is_none() && item.age_secs >= u64::from(rules.dev_server_min_age_hours) * HOUR
+        What::DevServer(dev) => {
+            dev.tree.tty.is_none()
+                && item.age_secs >= u64::from(rules.dev_server_min_age_hours) * HOUR
         }
-        Kind::AgentSession => item
+        What::AgentSession(session) => session
             .idle_secs
             .is_some_and(|idle| idle >= u64::from(rules.agent_idle_days) * DAY),
-        Kind::App => {
+        What::App(_) => {
             rules.messengers.contains(&item.title)
                 && item.footprint.0 as f64 >= rules.messenger_min_gb * GIB as f64
         }
-        Kind::Other | Kind::System => false,
+        What::Other(_) | What::System(_) => false,
     };
-    if over { past_threshold(item.kind) } else { &[] }
+    if over { past_threshold(kind) } else { &[] }
 }
 
 /// What the clean list asks for an item of `kind`, best first: a session
@@ -142,9 +144,9 @@ const fn past_threshold(kind: Kind) -> &'static [Action] {
 mod tests {
     use crate::fixture;
     use crate::model::{
-        Action, AppMeta, Bytes, CmuxTab, Item, ItemId, ItemKey, Kind, Pid, ProcKey,
+        Action, AgentMeta, App, Bytes, CmuxTab, Dev, DevKey, Item, ItemKey, Kind, Pid, ProcKey,
+        ProcTree, Protected, Session, StartTime, What,
     };
-    use crate::model::{Protected, StartTime};
 
     use crate::units::{DAY, GIB, HOUR};
 
@@ -155,31 +157,49 @@ mod tests {
         start: StartTime(1),
     };
 
-    /// An unprotected item of `kind` that no default threshold matches, with
-    /// a key, and for an app a main process to ask.
-    fn item(kind: Kind) -> Item {
-        let app = kind == Kind::App;
-        let id = if app {
-            ItemId::App("Thing".into())
-        } else {
-            ItemId::Tree(MAIN)
-        };
+    /// An unprotected item that is `what`, rooted at `MAIN` or with it as
+    /// its app process.
+    fn thing(what: What) -> Item {
         Item {
-            key: Some(if app {
-                ItemKey::App("Thing".into())
-            } else {
-                ItemKey::Dev {
-                    folder: "~/thing".into(),
-                    command: "thing".into(),
-                }
-            }),
             title: "Thing".into(),
             members: vec![MAIN],
-            app: app.then(|| AppMeta {
-                bundle: "/Applications/Thing.app".into(),
-                main: Some(MAIN),
+            ..fixture::item(what)
+        }
+    }
+
+    /// An unprotected item of `kind` that no default threshold matches, with
+    /// a key unless it is a system group, and for an app a main process to
+    /// ask.
+    fn item(kind: Kind) -> Item {
+        thing(match kind {
+            Kind::AgentSession => session_in(None, None),
+            Kind::DevServer => What::DevServer(dev(None)),
+            Kind::Daemon => What::Daemon(dev(None)),
+            Kind::Other => What::Other(dev(None)),
+            Kind::App => What::App(thing_app(Some(MAIN))),
+            Kind::System => What::System("thing".into()),
+        })
+    }
+
+    /// A dev tree with a key, on the terminal `tty` if any.
+    fn dev(tty: Option<&str>) -> Dev {
+        Dev {
+            tree: ProcTree {
+                tty: tty.map(Into::into),
+                ..fixture::root(MAIN)
+            },
+            key: Some(DevKey {
+                folder: "~/thing".into(),
+                command: "thing".into(),
             }),
-            ..fixture::item(id, kind)
+        }
+    }
+
+    fn thing_app(main: Option<ProcKey>) -> App {
+        App {
+            id: "Thing".into(),
+            bundle: "/Applications/Thing.app".into(),
+            main,
         }
     }
 
@@ -191,7 +211,7 @@ mod tests {
 
     fn with_pin(item: &Item, pin: Pin) -> Rules {
         let mut rules = Rules::default();
-        rules.set_pin(item.key.clone().unwrap(), Some(pin));
+        rules.set_pin(item.key().unwrap(), Some(pin));
         rules
     }
 
@@ -205,28 +225,35 @@ mod tests {
     fn server(age_secs: u64, tty: Option<&str>) -> Item {
         Item {
             age_secs,
-            tty: tty.map(Into::into),
-            ..item(Kind::DevServer)
+            ..thing(What::DevServer(dev(tty)))
         }
+    }
+
+    /// A session with a session id, in the cmux tab `cmux` if any.
+    fn session_in(cmux: Option<CmuxTab>, idle_secs: Option<u64>) -> What {
+        What::AgentSession(Session {
+            tree: fixture::root(MAIN),
+            agent: Some(AgentMeta {
+                session_id: Some("thing".into()),
+                ..AgentMeta::default()
+            }),
+            idle_secs,
+            cmux,
+        })
     }
 
     /// A session outside cmux.
     fn session(idle_secs: Option<u64>) -> Item {
-        Item {
-            idle_secs,
-            ..item(Kind::AgentSession)
-        }
+        thing(session_in(None, idle_secs))
     }
 
     /// A session in a cmux tab, where it can hibernate.
     fn in_cmux(idle_secs: Option<u64>) -> Item {
-        Item {
-            cmux: Some(CmuxTab {
-                surface: "S".into(),
-                workspace: "W".into(),
-            }),
-            ..session(idle_secs)
-        }
+        let tab = CmuxTab {
+            surface: "S".into(),
+            workspace: "W".into(),
+        };
+        thing(session_in(Some(tab), idle_secs))
     }
 
     fn app(title: &str, footprint: u64) -> Item {
@@ -402,10 +429,9 @@ mod tests {
 
     #[test]
     fn a_rule_whose_action_cannot_run_keeps() {
-        let closed = |title: &str, footprint| {
-            let mut item = app(title, footprint);
-            item.app.as_mut().unwrap().main = None;
-            item
+        let closed = |title: &str, footprint| Item {
+            what: What::App(thing_app(None)),
+            ..app(title, footprint)
         };
         assert_eq!(
             picked(closed("Slack", 5 * GIB), &Rules::default()),
@@ -425,14 +451,20 @@ mod tests {
         let past = server(30 * DAY, None);
         let mut rules = Rules::default();
         rules.set_pin(
-            ItemKey::Dev {
+            ItemKey::Dev(DevKey {
                 folder: "~/elsewhere".into(),
                 command: "thing".into(),
-            },
+            }),
             Some(Pin::Keep),
         );
         assert_eq!(picked(past.clone(), &rules), Action::Kill);
-        let keyless = Item { key: None, ..past };
+        let keyless = Item {
+            what: What::DevServer(Dev {
+                key: None,
+                ..dev(None)
+            }),
+            ..past
+        };
         assert_eq!(picked(keyless, &Rules::default()), Action::Kill);
     }
 
@@ -451,16 +483,20 @@ mod tests {
             ..in_cmux(Some(0))
         };
         for past in Kind::ALL
-            .map(|kind| Item {
+            .map(|kind| match kind {
+                Kind::AgentSession => session(Some(0)),
+                kind => item(kind),
+            })
+            .map(|item| Item {
                 cpu_pct: Some(0.0),
-                idle_secs: Some(0),
-                ..item(kind)
+                ..item
             })
             .into_iter()
             .chain([tabbed])
         {
-            let kind = past.kind;
-            for rules in [eager.clone(), with_pin(&past, Pin::Clean)] {
+            let kind = past.kind();
+            let pinned = past.key().map(|_| with_pin(&past, Pin::Clean));
+            for rules in [Some(eager.clone()), pinned].into_iter().flatten() {
                 let action = picked(past.clone(), &rules);
                 assert!(kind.actions().contains(&action), "{kind:?} {action:?}");
             }
@@ -471,9 +507,9 @@ mod tests {
     /// thresholds pass over it, while the lists a person writes still apply.
     #[test]
     fn a_launchd_job_is_not_cleaned_by_a_threshold_but_the_clean_list_still_can() {
-        let job = |item: Item| Item {
-            launchd_job: Some("com.example.job".into()),
-            ..item
+        let job = |mut item: Item| {
+            fixture::tree_mut(&mut item).launchd_job = Some("com.example.job".into());
+            item
         };
         let eager = Rules {
             daemon_max_cpu_pct: f64::INFINITY,

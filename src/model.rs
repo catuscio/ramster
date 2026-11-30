@@ -5,6 +5,7 @@ use std::ops::Add;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::units::{GIB, MB};
@@ -342,17 +343,23 @@ pub enum ItemKey {
     App(String),
     /// An agent session's session id.
     Session(String),
-    /// A dev process tree: its working folder with home as `~`, then the
-    /// program and arguments `title::dev_command` names it by.
-    Dev { folder: String, command: String },
+    Dev(DevKey),
 }
 
-impl ItemKey {
+/// A dev process tree across restarts: its working folder with home as
+/// `~`, then the program and arguments `title::dev_command` names it by.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DevKey {
+    pub folder: String,
+    pub command: String,
+}
+
+impl DevKey {
     /// `None` when either part is empty, or when the folder holds `::` and
     /// so would not read back as itself.
-    pub fn dev(folder: String, command: String) -> Option<Self> {
+    pub fn new(folder: String, command: String) -> Option<Self> {
         (!folder.is_empty() && !folder.contains("::") && !command.is_empty())
-            .then_some(ItemKey::Dev { folder, command })
+            .then_some(DevKey { folder, command })
     }
 }
 
@@ -361,7 +368,7 @@ impl fmt::Display for ItemKey {
         match self {
             ItemKey::App(id) => write!(f, "app:{id}"),
             ItemKey::Session(id) => write!(f, "session:{id}"),
-            ItemKey::Dev { folder, command } => write!(f, "dev:{folder}::{command}"),
+            ItemKey::Dev(DevKey { folder, command }) => write!(f, "dev:{folder}::{command}"),
         }
     }
 }
@@ -396,7 +403,8 @@ impl FromStr for ItemKey {
             "session" => Ok(ItemKey::Session(rest.to_owned())),
             "dev" => {
                 let (folder, command) = rest.split_once("::").ok_or_else(bad)?;
-                ItemKey::dev(folder.to_owned(), command.to_owned()).ok_or_else(bad)
+                let key = DevKey::new(folder.to_owned(), command.to_owned());
+                key.map(ItemKey::Dev).ok_or_else(bad)
             }
             _ => Err(bad()),
         }
@@ -470,9 +478,73 @@ impl Serialize for AgentStatus {
     }
 }
 
+/// What every item has, and in `what` what only its kind has: its kind, id
+/// and key follow from that.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub title: String,
+    pub footprint: Bytes,
+    pub members: Vec<ProcKey>,
+    pub age_secs: u64,
+    /// `None` unless a member ran in both snapshots the inventory compared.
+    pub cpu_pct: Option<f32>,
+    pub ports: Vec<u16>,
+    pub protected: Option<Protected>,
+    pub preselected: Action,
+    pub what: What,
+}
+
+/// One variant per `Kind`, holding what only that kind has.
+#[derive(Clone, Debug)]
+pub enum What {
+    AgentSession(Session),
+    DevServer(Dev),
+    Daemon(Dev),
+    Other(Dev),
+    App(App),
+    /// What is left outside every tree and app, grouped by this name.
+    System(String),
+}
+
+/// A process tree's root, which sessions and dev processes are known by.
+#[derive(Clone, Debug)]
+pub struct ProcTree {
+    pub root: ProcKey,
+    /// The terminal app, tmux, or launchd that holds the tree.
+    pub host: String,
+    pub tty: Option<String>,
+    pub cwd: Option<PathBuf>,
+    /// The label of the launchd job the root runs in. launchd starts it and
+    /// stops it, so no threshold cleans it up and a reboot does not start
+    /// it again.
+    pub launchd_job: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub tree: ProcTree,
+    /// `None` for a Codex session, and a Claude one Claude Code records
+    /// nothing of.
+    pub agent: Option<AgentMeta>,
+    pub idle_secs: Option<u64>,
+    /// The cmux tab it runs in; `None` outside cmux.
+    pub cmux: Option<CmuxTab>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Dev {
+    pub tree: ProcTree,
+    /// `None` when its working folder or command is unknown.
+    pub key: Option<DevKey>,
+}
+
 /// What quitting and reopening an app needs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct AppMeta {
+pub struct App {
+    /// The bundle's name, or its path when another running bundle has the
+    /// same name: the text of the item's id and key.
+    #[serde(skip)]
+    pub id: String,
     /// The outermost `.app` folder the item's processes run from.
     pub bundle: PathBuf,
     /// The member running from directly inside `<bundle>/Contents/MacOS/`,
@@ -481,37 +553,107 @@ pub struct AppMeta {
     pub main: Option<ProcKey>,
 }
 
-/// `host`, `tty` and `cwd` describe the root of a process tree; app and
-/// group buckets have none. Only app items have `app`.
-#[derive(Clone, Debug, Serialize)]
-pub struct Item {
-    pub id: ItemId,
-    /// `None` for system groups, and for sessions and dev trees whose
+impl Item {
+    pub const fn kind(&self) -> Kind {
+        match self.what {
+            What::AgentSession(_) => Kind::AgentSession,
+            What::DevServer(_) => Kind::DevServer,
+            What::Daemon(_) => Kind::Daemon,
+            What::Other(_) => Kind::Other,
+            What::App(_) => Kind::App,
+            What::System(_) => Kind::System,
+        }
+    }
+
+    pub fn id(&self) -> ItemId {
+        match &self.what {
+            What::App(app) => ItemId::App(app.id.clone()),
+            What::System(name) => ItemId::Group(name.clone()),
+            What::AgentSession(Session { tree, .. })
+            | What::DevServer(Dev { tree, .. })
+            | What::Daemon(Dev { tree, .. })
+            | What::Other(Dev { tree, .. }) => ItemId::Tree(tree.root),
+        }
+    }
+
+    /// `None` for a system group, and for a session or dev tree whose
     /// session id, folder or command is unknown.
-    pub key: Option<ItemKey>,
-    pub kind: Kind,
-    pub title: String,
-    pub footprint: Bytes,
-    pub members: Vec<ProcKey>,
-    pub host: Option<String>,
-    pub tty: Option<String>,
-    pub age_secs: u64,
-    pub idle_secs: Option<u64>,
-    /// `None` unless a member ran in both snapshots the inventory compared.
-    pub cpu_pct: Option<f32>,
-    pub ports: Vec<u16>,
-    pub cwd: Option<PathBuf>,
-    pub protected: Option<Protected>,
-    pub preselected: Action,
-    pub agent: Option<AgentMeta>,
-    pub app: Option<AppMeta>,
-    /// The cmux tab an agent session runs in; `None` for one outside cmux
-    /// and for every other kind.
-    pub cmux: Option<CmuxTab>,
-    /// The label of the launchd job a process tree's root runs in. launchd
-    /// starts it and stops it, so no threshold cleans it up and a reboot
-    /// does not start it again. `None` for anything else, buckets included.
-    pub launchd_job: Option<String>,
+    pub fn key(&self) -> Option<ItemKey> {
+        match &self.what {
+            What::AgentSession(session) => {
+                let id = session.agent.as_ref()?.session_id.as_ref();
+                id.filter(|id| !id.is_empty())
+                    .cloned()
+                    .map(ItemKey::Session)
+            }
+            What::DevServer(dev) | What::Daemon(dev) | What::Other(dev) => {
+                dev.key.clone().map(ItemKey::Dev)
+            }
+            What::App(app) => Some(ItemKey::App(app.id.clone())),
+            What::System(_) => None,
+        }
+    }
+
+    /// `None` for an app or a system group.
+    pub fn tree(&self) -> Option<&ProcTree> {
+        match &self.what {
+            What::AgentSession(Session { tree, .. })
+            | What::DevServer(Dev { tree, .. })
+            | What::Daemon(Dev { tree, .. })
+            | What::Other(Dev { tree, .. }) => Some(tree),
+            What::App(_) | What::System(_) => None,
+        }
+    }
+}
+
+/// One flat object, `kind` beside what every item has, as before `what`
+/// held part of it: a field of another kind is left out, while one of its
+/// kind with no value is `null`.
+impl Serialize for Item {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let tree = self.tree();
+        let session = match &self.what {
+            What::AgentSession(session) => Some(session),
+            _ => None,
+        };
+        let mut map = s.serialize_map(None)?;
+        map.serialize_entry("id", &self.id())?;
+        if !matches!(self.what, What::System(_)) {
+            map.serialize_entry("key", &self.key())?;
+        }
+        map.serialize_entry("kind", &self.kind())?;
+        map.serialize_entry("title", &self.title)?;
+        map.serialize_entry("footprint", &self.footprint)?;
+        map.serialize_entry("members", &self.members)?;
+        if let Some(tree) = tree {
+            map.serialize_entry("host", &tree.host)?;
+            map.serialize_entry("tty", &tree.tty)?;
+        }
+        map.serialize_entry("age_secs", &self.age_secs)?;
+        if let Some(session) = session {
+            map.serialize_entry("idle_secs", &session.idle_secs)?;
+        }
+        map.serialize_entry("cpu_pct", &self.cpu_pct)?;
+        map.serialize_entry("ports", &self.ports)?;
+        if let Some(tree) = tree {
+            map.serialize_entry("cwd", &tree.cwd)?;
+        }
+        map.serialize_entry("protected", &self.protected)?;
+        map.serialize_entry("preselected", &self.preselected)?;
+        if let Some(session) = session {
+            map.serialize_entry("agent", &session.agent)?;
+        }
+        if let What::App(app) = &self.what {
+            map.serialize_entry("app", app)?;
+        }
+        if let Some(session) = session {
+            map.serialize_entry("cmux", &session.cmux)?;
+        }
+        if let Some(tree) = tree {
+            map.serialize_entry("launchd_job", &tree.launchd_job)?;
+        }
+        map.end()
+    }
 }
 
 /// The summed footprint of `items`.
@@ -566,7 +708,7 @@ pub struct Inventory {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, ItemKey};
+    use super::{AgentStatus, DevKey, ItemKey};
 
     #[test]
     fn an_agent_status_prints_the_text_it_was_read_from() {
@@ -583,9 +725,11 @@ mod tests {
 
     #[test]
     fn item_keys_round_trip_through_text() {
-        let dev = |folder: &str, command: &str| ItemKey::Dev {
-            folder: folder.into(),
-            command: command.into(),
+        let dev = |folder: &str, command: &str| {
+            ItemKey::Dev(DevKey {
+                folder: folder.into(),
+                command: command.into(),
+            })
         };
         for (text, key) in [
             ("app:Slack", ItemKey::App("Slack".into())),
@@ -623,11 +767,11 @@ mod tests {
 
     #[test]
     fn a_dev_key_needs_both_parts_and_a_folder_that_reads_back() {
-        assert!(ItemKey::dev("~/web".into(), "next dev".into()).is_some());
-        assert_eq!(ItemKey::dev("".into(), "next dev".into()), None);
-        assert_eq!(ItemKey::dev("~/web".into(), "".into()), None);
+        assert!(DevKey::new("~/web".into(), "next dev".into()).is_some());
+        assert_eq!(DevKey::new("".into(), "next dev".into()), None);
+        assert_eq!(DevKey::new("~/web".into(), "".into()), None);
         assert_eq!(
-            ItemKey::dev("~/a::b".into(), "next dev".into()),
+            DevKey::new("~/a::b".into(), "next dev".into()),
             None,
             "would read back as folder ~/a"
         );

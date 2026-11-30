@@ -17,7 +17,7 @@ use crate::act::Request;
 use crate::cmux::{self, Call, Cmux};
 use crate::help::{self, Command};
 use crate::inventory::{self, Tree};
-use crate::model::{Action, Inventory, ItemId, ItemKey, Kind, Protected, Snapshot};
+use crate::model::{Action, Inventory, Item, ItemId, ItemKey, Protected, Snapshot, What};
 use crate::title;
 use crate::units::DAY;
 use crate::{file, sys};
@@ -129,45 +129,49 @@ pub fn record(
     unresumed: Vec<Unresumed>,
 ) -> State {
     let chosen: HashMap<&ItemId, Action> = cleaning.iter().map(|r| (&r.id, r.action)).collect();
-    let action = |id: &ItemId| chosen.get(id).copied().unwrap_or(Action::Keep);
+    let action = |item: &Item| chosen.get(&item.id()).copied().unwrap_or(Action::Keep);
     let items = &inventory.items;
     let apps = items
         .iter()
-        .filter(|i| i.kind == Kind::App && i.protected != Some(Protected::NotOurs))
-        .filter(|i| action(&i.id) != Action::Quit)
-        .filter_map(|i| i.app.as_ref().filter(|app| app.main.is_some()))
-        .map(|app| app.bundle.clone())
+        .filter(|i| i.protected != Some(Protected::NotOurs) && action(i) != Action::Quit)
+        .filter_map(|i| match &i.what {
+            What::App(app) if app.main.is_some() => Some(app.bundle.clone()),
+            _ => None,
+        })
         .filter(|bundle| cmux.as_ref().is_none_or(|c| c.bundle() != bundle.as_path()))
         .collect();
     let servers = items
         .iter()
-        .filter(|i| i.kind == Kind::DevServer && action(&i.id) != Action::Kill)
-        .filter(|i| i.launchd_job.is_none())
-        .map(|i| Server {
+        .filter(|i| action(i) != Action::Kill)
+        .filter_map(|i| match &i.what {
+            What::DevServer(dev) if dev.tree.launchd_job.is_none() => Some((i, dev)),
+            _ => None,
+        })
+        .map(|(i, dev)| Server {
             title: title::title(i, snapshot).into_owned(),
-            cwd: i.cwd.clone(),
-            args: match &i.id {
-                ItemId::Tree(root) => snapshot
-                    .procs
-                    .get(&root.pid)
-                    .and_then(|p| p.own.as_ref())
-                    .map(|own| own.args.clone())
-                    .unwrap_or_default(),
-                ItemId::App(_) | ItemId::Group(_) => Vec::new(),
-            },
-            key: i.key.clone(),
+            cwd: dev.tree.cwd.clone(),
+            args: snapshot
+                .procs
+                .get(&dev.tree.root.pid)
+                .and_then(|p| p.own.as_ref())
+                .map(|own| own.args.clone())
+                .unwrap_or_default(),
+            key: dev.key.clone().map(ItemKey::Dev),
         })
         .collect();
     let closed: HashSet<&str> = items
         .iter()
-        .filter(|i| action(&i.id) == Action::Close)
-        .filter_map(|i| Some(i.cmux.as_ref()?.surface.as_str()))
+        .filter(|i| action(i) == Action::Close)
+        .filter_map(|i| match &i.what {
+            What::AgentSession(session) => Some(session.cmux.as_ref()?.surface.as_str()),
+            _ => None,
+        })
         .collect();
     let cleaned = cleaning
         .iter()
         .filter(|r| r.action != Action::Keep)
         .filter_map(|r| {
-            let item = items.iter().find(|i| i.id == r.id)?;
+            let item = items.iter().find(|i| i.id() == r.id)?;
             Some(Cleaned {
                 id: r.id.clone(),
                 title: title::title(item, snapshot).into_owned(),
@@ -425,13 +429,18 @@ impl Running {
         Running {
             apps: items
                 .iter()
-                .filter_map(|i| i.app.as_ref().filter(|app| app.main.is_some()))
-                .map(|app| app.bundle.clone())
+                .filter_map(|i| match &i.what {
+                    What::App(app) if app.main.is_some() => Some(app.bundle.clone()),
+                    _ => None,
+                })
                 .collect(),
             dev: items
                 .iter()
-                .filter(|i| matches!(i.kind, Kind::DevServer | Kind::Daemon | Kind::Other))
-                .filter_map(|i| i.key.clone())
+                .filter_map(|i| match &i.what {
+                    What::DevServer(dev) | What::Daemon(dev) | What::Other(dev) => dev.key.clone(),
+                    _ => None,
+                })
+                .map(ItemKey::Dev)
                 .collect(),
         }
     }
@@ -1215,9 +1224,9 @@ mod tests {
         let api = inventory
             .items
             .iter_mut()
-            .find(|i| i.id == tree(210))
+            .find(|i| i.id() == tree(210))
             .unwrap();
-        api.launchd_job = Some("com.example.api".into());
+        fixture::tree_mut(api).launchd_job = Some("com.example.api".into());
         let state = record(&inventory, &snapshot, &[], None, None, Vec::new());
         let titles: Vec<&str> = state.servers.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(

@@ -7,7 +7,7 @@ use std::iter;
 use std::path::Path;
 
 use crate::inventory::is_interpreter;
-use crate::model::{Item, ItemId, Kind, Snapshot};
+use crate::model::{Item, Snapshot, What};
 
 /// Interpreter options that take the next argument as their value.
 const VALUE_OPTIONS: &[&str] = &[
@@ -60,18 +60,17 @@ pub enum Parts<'a> {
 }
 
 pub fn title_parts<'a>(item: &'a Item, snapshot: &Snapshot) -> Parts<'a> {
-    let (Kind::DevServer | Kind::Daemon | Kind::Other, ItemId::Tree(root)) = (item.kind, &item.id)
-    else {
+    let (What::DevServer(dev) | What::Daemon(dev) | What::Other(dev)) = &item.what else {
         return Parts::Plain(&item.title);
     };
     let args = snapshot
         .procs
-        .get(&root.pid)
+        .get(&dev.tree.root.pid)
         .and_then(|p| p.own.as_ref())
-        .filter(|own| own.start == root.start && !own.args.is_empty())
+        .filter(|own| own.start == dev.tree.root.start && !own.args.is_empty())
         .map(|own| own.args.as_slice());
     match args {
-        Some(args) => Parts::Dev(dev_parts(item.cwd.as_deref(), &snapshot.home, args)),
+        Some(args) => Parts::Dev(dev_parts(dev.tree.cwd.as_deref(), &snapshot.home, args)),
         None => Parts::Plain(&item.title),
     }
 }

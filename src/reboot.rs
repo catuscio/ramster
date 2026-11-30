@@ -19,7 +19,7 @@ use crate::agents::Transcripts;
 use crate::cmux::Cmux;
 use crate::help::{self, Command};
 use crate::inventory::{self, Tree};
-use crate::model::{Action, AgentStatus, Inventory, Item, Kind, Protected};
+use crate::model::{Action, AgentStatus, Inventory, Item, Protected, What};
 use crate::restore::{self, Paths, State, Status, Unresumed};
 use crate::rules::{self, Rules};
 use crate::run::{self, Options};
@@ -111,7 +111,7 @@ fn choices(inventory: &Inventory, given: &[Request]) -> Vec<Request> {
         .iter()
         .filter(|i| i.preselected != Action::Keep)
         .map(|i| Request {
-            id: i.id.clone(),
+            id: i.id(),
             action: i.preselected,
         })
         .collect();
@@ -131,11 +131,13 @@ fn busy(inventory: &Inventory) -> Vec<&Item> {
     inventory
         .items
         .iter()
-        .filter(|i| i.kind == Kind::AgentSession)
         .filter(|i| i.protected != Some(Protected::CurrentSession))
-        .filter(|i| {
-            let status = i.agent.as_ref().and_then(|a| a.status.as_ref());
-            status == Some(&AgentStatus::Busy)
+        .filter(|i| match &i.what {
+            What::AgentSession(session) => {
+                let status = session.agent.as_ref().and_then(|a| a.status.as_ref());
+                status == Some(&AgentStatus::Busy)
+            }
+            _ => false,
         })
         .collect()
 }
@@ -296,8 +298,8 @@ fn running_apps() -> Vec<String> {
     inventory
         .items
         .into_iter()
-        .filter(|i| i.kind == Kind::App && i.protected != Some(Protected::NotOurs))
-        .filter(|i| i.app.as_ref().is_some_and(|app| app.main.is_some()))
+        .filter(|i| i.protected != Some(Protected::NotOurs))
+        .filter(|i| matches!(&i.what, What::App(app) if app.main.is_some()))
         .map(|i| i.title)
         .collect()
 }
@@ -363,7 +365,7 @@ pub fn run(args: &[&str], rules: Rules, config: &Path, dir: &Path, agents: &Path
     if !busy.is_empty() {
         let names: String = busy
             .iter()
-            .map(|i| format!("  {}  {}\n", i.id, i.title))
+            .map(|i| format!("  {}  {}\n", i.id(), i.title))
             .collect();
         if !args.force {
             eprint!(
@@ -634,7 +636,10 @@ mod tests {
             (Pid(300), meta(Some(AgentStatus::Busy))),
         ]);
         let inventory = build(&Tree::new(&snap), None, &agents);
-        let ids: Vec<String> = busy(&inventory).iter().map(|i| i.id.to_string()).collect();
+        let ids: Vec<String> = busy(&inventory)
+            .iter()
+            .map(|i| i.id().to_string())
+            .collect();
         assert_eq!(ids, [tree(300).to_string()], "103 runs this ramster");
 
         for status in [
