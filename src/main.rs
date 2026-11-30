@@ -44,15 +44,43 @@ fn main() -> ExitCode {
         ["apply", requests @ ..] => with_history(|history| cli::apply(requests, &history)),
         ["sample"] => with_history(|history| cli::sample(&history)),
         ["snapshot", "--json"] => cli::print_json(&sys::snapshot()),
+        ["--version" | "-V"] => {
+            println!("ramster {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        ["--help" | "-h" | "help"] => {
+            println!("{}", help());
+            ExitCode::SUCCESS
+        }
         _ => {
-            eprintln!(
-                "usage: ramster\n       ramster list [--json]\n       {}\n       {}\n       ramster sample\n       ramster snapshot --json",
-                cli::APPLY_USAGE,
-                cli::RULE_USAGE,
-            );
+            eprintln!("{}", help());
             ExitCode::from(2)
         }
     }
+}
+
+/// What `--help` prints, and what a command line that matches nothing gets
+/// on stderr.
+fn help() -> String {
+    format!(
+        "ramster {version}: see what holds your Mac's memory, and clean it up
+
+usage: ramster                    open the TUI (prints the list when not on a terminal)
+       ramster list [--json]      the same groups as text or JSON
+       {apply}
+       {rule}
+       ramster sample             record one line of history
+       ramster snapshot --json    the raw process and memory snapshot
+       ramster --version
+       ramster --help
+
+An <id> comes from `ramster list`. Actions: keep, kill, close, restart, quit.
+Config: ~/.config/ramster/config.toml (RAMSTER_CONFIG overrides the path).
+History: ~/.local/state/ramster/history.jsonl (RAMSTER_STATE_DIR overrides the folder).",
+        version = env!("CARGO_PKG_VERSION"),
+        apply = cli::APPLY_USAGE,
+        rule = cli::RULE_USAGE,
+    )
 }
 
 /// Runs `command` with the rules and the file they came from, or says why
