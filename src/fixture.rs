@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use crate::inventory::{Tree, build};
 use crate::model::{
-    Action, AgentMeta, AgentStatus, Bytes, Host, Inventory, Item, ItemId, ItemKey, Kind, OwnProc,
-    Pid, Proc, ProcKey, Snapshot, StartTime,
+    Action, AgentMeta, AgentStatus, Bytes, CmuxTab, Host, Inventory, Item, ItemId, ItemKey, Kind,
+    OwnProc, Pid, Proc, ProcKey, Snapshot, StartTime,
 };
 use crate::title::basename;
 use crate::units::{DAY, GIB, MB};
@@ -34,6 +34,8 @@ pub struct Spec {
     mb: u64,
     /// Whether what `OwnProc` holds can be read: ours and not a zombie.
     readable: bool,
+    /// The cmux tab's surface and workspace.
+    cmux: Option<(&'static str, &'static str)>,
 }
 
 /// A process of ours started at `start(pid)`, 10M, with no tty, folder or
@@ -51,6 +53,7 @@ pub fn spec(pid: i32, ppid: i32, path: &'static str, args: &'static [&'static st
         ports: &[],
         mb: 10,
         readable: true,
+        cmux: None,
     }
 }
 
@@ -79,6 +82,14 @@ impl Spec {
 
     pub fn comm(self, comm: &'static str) -> Self {
         Spec { comm, ..self }
+    }
+
+    /// Started in the cmux tab `surface` of the workspace `workspace`.
+    pub fn cmux(self, surface: &'static str, workspace: &'static str) -> Self {
+        Spec {
+            cmux: Some((surface, workspace)),
+            ..self
+        }
     }
 
     /// No executable path, as when the binary was replaced on disk.
@@ -120,6 +131,10 @@ impl From<Spec> for Proc {
                 footprint: Bytes(s.mb * MB),
                 cpu_time_ns: 0,
                 listen_ports: s.ports.to_vec(),
+                cmux: s.cmux.map(|(surface, workspace)| CmuxTab {
+                    surface: surface.into(),
+                    workspace: workspace.into(),
+                }),
             }),
         }
     }
@@ -315,5 +330,6 @@ pub fn item(id: ItemId, kind: Kind) -> Item {
         preselected: Action::Keep,
         agent: None,
         app: None,
+        cmux: None,
     }
 }

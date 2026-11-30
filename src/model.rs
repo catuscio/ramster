@@ -88,6 +88,17 @@ pub struct OwnProc {
     pub footprint: Bytes,
     pub cpu_time_ns: u64,
     pub listen_ports: Vec<u16>,
+    /// The cmux tab the process was started in, if any.
+    pub cmux: Option<CmuxTab>,
+}
+
+/// A cmux terminal tab: the `CMUX_SURFACE_ID` and `CMUX_WORKSPACE_ID` cmux
+/// puts in the environment of what it runs, read from the environment the
+/// process started with. The only variables ramster reads from there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CmuxTab {
+    pub surface: String,
+    pub workspace: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -309,6 +320,14 @@ impl Serialize for ItemId {
     }
 }
 
+impl<'de> Deserialize<'de> for ItemId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 /// What an item is across restarts, for the keep and clean lists: no pid,
 /// start time or age. The text form (`app:<id>`, `session:<id>`,
 /// `dev:<folder>::<command>`) is what `list --json` prints and the rules
@@ -482,6 +501,9 @@ pub struct Item {
     pub preselected: Action,
     pub agent: Option<AgentMeta>,
     pub app: Option<AppMeta>,
+    /// The cmux tab an agent session runs in; `None` for one outside cmux
+    /// and for every other kind.
+    pub cmux: Option<CmuxTab>,
 }
 
 /// The summed footprint of `items`.

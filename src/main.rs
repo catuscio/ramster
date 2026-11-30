@@ -1,6 +1,7 @@
 mod act;
 mod agents;
 mod cli;
+mod cmux;
 mod config;
 mod file;
 #[cfg(test)]
@@ -9,6 +10,8 @@ mod held;
 mod history;
 mod inventory;
 mod model;
+mod reboot;
+mod restore;
 mod rules;
 mod run;
 mod show;
@@ -42,6 +45,10 @@ fn main() -> ExitCode {
             Err(code) => code,
         },
         ["apply", requests @ ..] => with_history(|history| cli::apply(requests, &history)),
+        ["reboot", rest @ ..] => with_state(|dir, agents| {
+            with_rules(|rules, config| reboot::run(rest, rules, &config, &dir, &agents))
+        }),
+        ["restore", rest @ ..] => with_state(|dir, agents| restore::run(rest, &dir, &agents)),
         ["sample"] => with_history(|history| cli::sample(&history)),
         ["snapshot", "--json"] => cli::print_json(&sys::snapshot()),
         ["--version" | "-V"] => {
@@ -68,17 +75,23 @@ fn help() -> String {
 usage: ramster                    open the TUI (prints the list when not on a terminal)
        ramster list [--json]      the same groups as text or JSON
        {apply}
+       {reboot}
+       {restore}
        {rule}
        ramster sample             record one line of history
        ramster snapshot --json    the raw process and memory snapshot
        ramster --version
        ramster --help
 
-An <id> comes from `ramster list`. Actions: keep, kill, close, restart, quit.
+An <id> comes from `ramster list`. Actions: keep, kill, hibernate, close, restart, quit.
+`ramster reboot` cleans up and restarts the Mac. `ramster restore` runs once after login.
+With --dry-run, apply, reboot and restore print what would happen and change nothing.
 Config: ~/.config/ramster/config.toml (RAMSTER_CONFIG overrides the path).
 History: ~/.local/state/ramster/history.jsonl (RAMSTER_STATE_DIR overrides the folder).",
         version = env!("CARGO_PKG_VERSION"),
         apply = cli::APPLY_USAGE,
+        reboot = reboot::USAGE,
+        restore = restore::USAGE,
         rule = cli::RULE_USAGE,
     )
 }
@@ -102,9 +115,21 @@ fn with_rules(command: impl FnOnce(Rules, PathBuf) -> ExitCode) -> ExitCode {
 /// Runs `command` with the history file, or says why there is none and
 /// exits 2 without running it.
 fn with_history(command: impl FnOnce(PathBuf) -> ExitCode) -> ExitCode {
-    match history_path() {
-        Ok(path) => command(path),
+    match state_dir() {
+        Ok(dir) => command(history::path(&dir)),
         Err(code) => code,
+    }
+}
+
+/// Runs `command` with the state folder and the `LaunchAgents` folder, or
+/// says why there is none and exits 2 without running it.
+fn with_state(command: impl FnOnce(PathBuf, PathBuf) -> ExitCode) -> ExitCode {
+    let agents = std::env::home_dir()
+        .map(|home| home.join("Library/LaunchAgents"))
+        .ok_or_else(|| usage("no home folder to find Library/LaunchAgents in"));
+    match (state_dir(), agents) {
+        (Ok(dir), Ok(agents)) => command(dir, agents),
+        (Err(code), _) | (_, Err(code)) => code,
     }
 }
 
@@ -120,17 +145,17 @@ fn config_path() -> Result<PathBuf, ExitCode> {
     }
 }
 
-/// `history.jsonl` in `RAMSTER_STATE_DIR` when it is set, else in
-/// `~/.local/state/ramster`. The one place that reads the variable.
-fn history_path() -> Result<PathBuf, ExitCode> {
-    let dir = match std::env::var_os("RAMSTER_STATE_DIR") {
-        Some(dir) if dir.is_empty() => return Err(usage("RAMSTER_STATE_DIR is set but empty")),
-        Some(dir) => PathBuf::from(dir),
+/// `RAMSTER_STATE_DIR` when it is set, else `~/.local/state/ramster`: where
+/// the history and the restore state live. The one place that reads the
+/// variable.
+fn state_dir() -> Result<PathBuf, ExitCode> {
+    match std::env::var_os("RAMSTER_STATE_DIR") {
+        Some(dir) if dir.is_empty() => Err(usage("RAMSTER_STATE_DIR is set but empty")),
+        Some(dir) => Ok(PathBuf::from(dir)),
         None => std::env::home_dir()
             .map(|home| history::default_dir(&home))
-            .ok_or_else(|| usage("no home folder to find .local/state/ramster in"))?,
-    };
-    Ok(history::path(&dir))
+            .ok_or_else(|| usage("no home folder to find .local/state/ramster in")),
+    }
 }
 
 /// Says why the environment cannot be used, for an exit with code 2.

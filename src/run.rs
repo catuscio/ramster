@@ -67,7 +67,10 @@ impl Run {
             let alive: &[Pid] = match outcome {
                 Outcome::Survived { pids } => pids,
                 Outcome::Done { .. } => &[],
-                Outcome::WouldRun { .. } | Outcome::Kept | Outcome::Refused { .. } => continue,
+                Outcome::WouldRun { .. }
+                | Outcome::Kept
+                | Outcome::Refused { .. }
+                | Outcome::Declined { .. } => continue,
             };
             gone.extend(targets.iter().filter(|t| !alive.contains(&t.pid)));
         }

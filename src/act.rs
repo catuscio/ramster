@@ -8,12 +8,15 @@ use std::time::{Duration, Instant};
 use serde::de::{IntoDeserializer, value};
 use serde::{Deserialize, Serialize};
 
+use crate::cmux::{Call, Cmux};
 use crate::inventory::{Tree, is_main_exe};
 use crate::model::{Action, AppMeta, Inventory, Item, ItemId, Pid, ProcKey, Protected, Snapshot};
 use crate::sys::{self, Signal};
 
 const POLL: Duration = Duration::from_millis(500);
 const FORCE_WAIT: Duration = Duration::from_secs(1);
+/// How long cmux gets to answer one call.
+const CMUX_WAIT: Duration = Duration::from_secs(15);
 
 /// One `<id>=<action>` argument of `apply`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,9 +54,10 @@ pub enum Refusal {
     NotAllowed,
     CurrentSession,
     NotOurs,
-    /// Allowed by the table but not something `act` can do to this item:
-    /// not built yet, or an app item with no main process to ask, where only
-    /// helpers or extensions of a closed app run.
+    /// Allowed by the table but not something `act` can do to this item: a
+    /// session outside a cmux tab, or with no cmux running, cannot
+    /// hibernate; an app item with no main process, where only helpers or
+    /// extensions of a closed app run, cannot be asked to quit.
     Unsupported,
     /// The request to quit could not be sent: the app's main process ended
     /// first, or the system does not know it as an app it launched. Found
@@ -83,7 +87,9 @@ impl fmt::Display for Refusal {
             Refusal::NotAllowed => "this kind of item does not take that action",
             Refusal::CurrentSession => "it holds the session this ramster runs in",
             Refusal::NotOurs => "it belongs to the system or another user",
-            Refusal::Unsupported => "not built yet, or there is no app process to ask",
+            Refusal::Unsupported => {
+                "hibernate needs a session in a cmux tab with cmux running, and quit an app process to ask"
+            }
             Refusal::NotSent => "the request to quit could not be sent; quit the app itself",
         })
     }
@@ -104,6 +110,9 @@ enum Verdict {
         targets: Vec<ProcKey>,
     },
     Refused(Refusal),
+    /// cmux turned down the call that runs it, saying this. Found only when
+    /// a run makes the call, so nothing waits on its processes.
+    Declined(String),
 }
 
 impl Decision {
@@ -114,6 +123,7 @@ impl Decision {
             Verdict::Keep => Ok(&[]),
             Verdict::Run { targets, .. } => Ok(targets),
             Verdict::Refused(reason) => Err(*reason),
+            Verdict::Declined(_) => Ok(&[]),
         }
     }
 }
@@ -130,6 +140,9 @@ enum How {
         main: ProcKey,
         reopen: Option<PathBuf>,
     },
+    /// Make the cmux call, then wait for every target to end; SIGKILL what
+    /// is left on `--force`. Never SIGTERM: cmux ends what it stops.
+    Cmux(Call),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -146,13 +159,21 @@ pub enum Outcome {
     Survived {
         pids: Vec<Pid>,
     },
-    /// A dry run: `pids` are the targets a real run would end, in order.
+    /// A dry run: `pids` are the targets a real run would end, in order,
+    /// and `call` the cmux command line it would run first, if any. `--json`
+    /// leaves `call` out.
     WouldRun {
         pids: Vec<Pid>,
+        #[serde(skip)]
+        call: Option<String>,
     },
     Kept,
     Refused {
         reason: Refusal,
+    },
+    /// cmux turned the call down; `reason` is what it said.
+    Declined {
+        reason: String,
     },
 }
 
@@ -173,12 +194,16 @@ impl Outcome {
 }
 
 impl Verdict {
-    /// The outcome of a `keep` or a refusal; `ran` gives it for a run.
+    /// The outcome of a `keep`, a refusal or a call cmux declined; `ran`
+    /// gives it for a run.
     fn outcome(&self, ran: impl FnOnce(&How, &[ProcKey]) -> Outcome) -> Outcome {
         match self {
             Verdict::Keep => Outcome::Kept,
             Verdict::Run { how, targets } => ran(how, targets),
             Verdict::Refused(reason) => Outcome::Refused { reason: *reason },
+            Verdict::Declined(said) => Outcome::Declined {
+                reason: said.clone(),
+            },
         }
     }
 }
@@ -192,6 +217,7 @@ pub fn plan(inventory: &Inventory, snapshot: &Snapshot, requests: &[Request]) ->
         snapshot,
         mine: tree.ancestors(snapshot.me).into_iter().collect(),
         tree,
+        cmux: Cmux::running(inventory),
     };
     requests
         .iter()
@@ -205,6 +231,8 @@ struct Guard<'a> {
     tree: Tree<'a>,
     /// This process and its ancestors.
     mine: HashSet<Pid>,
+    /// The cmux app whose tool takes a session's calls, if one runs.
+    cmux: Option<Cmux>,
 }
 
 /// What carrying out an action does to an item's processes, before `plan`
@@ -214,59 +242,78 @@ enum Method {
     Keep,
     /// Signal the item's tree, root first.
     Signal,
+    /// Close the session's cmux tab; signal its tree, as `Signal`, when it
+    /// is in none.
+    Close,
+    /// Ask cmux to hibernate the session's tab; only in one.
+    Hibernate,
     /// Ask the app to quit; with `reopen`, open it again once it has.
     Quit {
         reopen: bool,
     },
 }
 
-/// How each action is carried out, or `None` while it is not built. The one
-/// place that knows which actions are built: `plan` refuses the others as
-/// `unsupported`, and the TUI offers only the ones `runs_on` accepts.
-const fn method(action: Action) -> Option<Method> {
+/// How each action is carried out: the one table `plan` and `runs_on` read.
+const fn method(action: Action) -> Method {
     match action {
-        Action::Keep => Some(Method::Keep),
-        Action::Kill | Action::Close => Some(Method::Signal),
-        Action::Quit => Some(Method::Quit { reopen: false }),
-        Action::Restart => Some(Method::Quit { reopen: true }),
-        Action::Hibernate => None,
+        Action::Keep => Method::Keep,
+        Action::Kill => Method::Signal,
+        Action::Close => Method::Close,
+        Action::Hibernate => Method::Hibernate,
+        Action::Quit => Method::Quit { reopen: false },
+        Action::Restart => Method::Quit { reopen: true },
     }
 }
 
 /// Whether `plan` runs `action` on `item` once its kind allows it and
-/// nothing protects it: the action is built, and an app has a main process
-/// to ask.
+/// nothing protects it: a session hibernates only in a cmux tab, and an app
+/// needs a main process to ask. The TUI offers only these, and the rules
+/// preselect only these.
 pub fn runs_on(item: &Item, action: Action) -> bool {
     match method(action) {
-        None => false,
-        Some(Method::Keep | Method::Signal) => true,
-        Some(Method::Quit { .. }) => item.app.as_ref().is_some_and(|app| app.main.is_some()),
+        Method::Keep | Method::Signal | Method::Close => true,
+        Method::Hibernate => item.cmux.is_some(),
+        Method::Quit { .. } => item.app.as_ref().is_some_and(|app| app.main.is_some()),
     }
 }
 
 impl Guard<'_> {
-    /// Earlier arms win: `keep` holds even for a protected item, and a
-    /// protected item is refused as such before anything else.
+    /// `keep` holds even for a protected item, and a protected item is
+    /// refused as such before anything else. A session in a cmux tab goes
+    /// through cmux while cmux runs.
     fn decide(&self, req: &Request) -> Result<Verdict, Refusal> {
         let item = self.resolve(&req.id)?;
         if !item.kind.actions().contains(&req.action) {
             return Err(Refusal::NotAllowed);
         }
-        match (method(req.action), item.protected, &item.id, &item.app) {
-            (Some(Method::Keep), ..) => Ok(Verdict::Keep),
-            (_, Some(p), ..) => Err(p.into()),
-            (Some(Method::Signal), None, ItemId::Tree(root), _) => Ok(Verdict::Run {
-                how: How::Signal,
-                targets: self.subtree(root.pid)?,
-            }),
+        let method = method(req.action);
+        if let Method::Keep = method {
+            return Ok(Verdict::Keep);
+        }
+        if let Some(p) = item.protected {
+            return Err(p.into());
+        }
+        let tab = item.cmux.as_ref().zip(self.cmux.as_ref());
+        let run = |how, root: &ProcKey| -> Result<Verdict, Refusal> {
+            let targets = self.subtree(root.pid)?;
+            Ok(Verdict::Run { how, targets })
+        };
+        match (method, &item.id, &item.app, tab) {
+            (Method::Hibernate, ItemId::Tree(root), _, Some((tab, cmux))) => {
+                run(How::Cmux(cmux.hibernate(tab)), root)
+            }
+            (Method::Close, ItemId::Tree(root), _, Some((tab, cmux))) => {
+                run(How::Cmux(cmux.close(tab)), root)
+            }
+            (Method::Signal | Method::Close, ItemId::Tree(root), ..) => run(How::Signal, root),
             (
-                Some(Method::Quit { reopen }),
-                None,
+                Method::Quit { reopen },
                 _,
                 Some(AppMeta {
                     bundle,
                     main: Some(main),
                 }),
+                _,
             ) => Ok(Verdict::Run {
                 how: How::Quit {
                     main: *main,
@@ -274,9 +321,7 @@ impl Guard<'_> {
                 },
                 targets: self.app_processes(item, *main)?,
             }),
-            (Some(Method::Signal | Method::Quit { .. }) | None, None, ..) => {
-                Err(Refusal::Unsupported)
-            }
+            _ => Err(Refusal::Unsupported),
         }
     }
 
@@ -345,21 +390,20 @@ impl Guard<'_> {
 }
 
 /// Ends every decision's targets together, within one `wait`. A tree gets
-/// SIGTERM, then SIGKILL on what is left if `force`. An app is asked to quit
-/// and never signalled; one whose request does not go out is refused as
-/// `not_sent` at once and waits on nothing. A restart whose app ended opens
-/// it again and waits up to `wait` more for it. One outcome per decision.
+/// SIGTERM, a session in cmux the cmux call, then SIGKILL on what is left of
+/// either if `force`. An app is asked to quit and never signalled; one whose
+/// request does not go out is refused as `not_sent` at once and waits on
+/// nothing, as does a call cmux declines. A restart whose app ended opens it
+/// again and waits up to `wait` more for it. One outcome per decision.
 pub fn execute(decisions: &[Decision], wait: Duration, force: bool) -> Vec<Outcome> {
-    let trees = run_targets(decisions.iter().map(|d| &d.0).filter(|v| {
-        matches!(
-            v,
-            Verdict::Run {
-                how: How::Signal,
-                ..
-            }
-        )
-    }));
-    let signallable: HashSet<ProcKey> = trees.iter().copied().collect();
+    let of = |wanted: fn(&How) -> bool| {
+        let verdicts = decisions.iter().map(|d| &d.0);
+        run_targets(verdicts.filter(move |v| matches!(v, Verdict::Run { how, .. } if wanted(how))))
+    };
+    let trees = of(|how| matches!(how, How::Signal));
+    let signallable: HashSet<ProcKey> = of(|how| matches!(how, How::Signal | How::Cmux(_)))
+        .into_iter()
+        .collect();
     let mut signalled = HashSet::new();
     send(&trees, Signal::Term, &mut signalled);
     let verdicts: Vec<Verdict> = decisions.iter().map(|d| ask(&d.0)).collect();
@@ -390,7 +434,7 @@ pub fn execute(decisions: &[Decision], wait: Duration, force: bool) -> Vec<Outco
                     How::Quit {
                         reopen: Some(_), ..
                     } if !back => Outcome::Survived { pids: Vec::new() },
-                    How::Quit { .. } => Outcome::Done {
+                    How::Quit { .. } | How::Cmux(_) => Outcome::Done {
                         pids: targets.iter().map(|k| k.pid).collect(),
                     },
                 }
@@ -400,27 +444,41 @@ pub fn execute(decisions: &[Decision], wait: Duration, force: bool) -> Vec<Outco
 }
 
 /// What `execute` would report, ending nothing: `would_run` with every
-/// target in the order a real run would act on them.
+/// target in the order a real run would act on them, and the cmux call it
+/// would make.
 pub fn preview(decisions: &[Decision]) -> Vec<Outcome> {
     decisions
         .iter()
         .map(|d| {
-            d.0.outcome(|_, targets| Outcome::WouldRun {
+            d.0.outcome(|how, targets| Outcome::WouldRun {
                 pids: targets.iter().map(|k| k.pid).collect(),
+                call: match how {
+                    How::Cmux(call) => Some(call.to_string()),
+                    How::Signal | How::Quit { .. } => None,
+                },
             })
         })
         .collect()
 }
 
-/// Asks the app of a quit or a restart to quit. The verdict comes back as
-/// it was once the request went out, and refused as `not_sent` when it did
-/// not; any other verdict comes back as it was.
+/// Asks the app of a quit or a restart to quit, and makes a session's cmux
+/// call. The verdict comes back as it was once the request went out or cmux
+/// took the call; refused as `not_sent` when the request did not go out,
+/// and declined with what cmux said when it turned the call down. Any other
+/// verdict comes back as it was.
 fn ask(verdict: &Verdict) -> Verdict {
     match verdict {
         Verdict::Run {
             how: How::Quit { main, .. },
             ..
         } if !sys::quit_app(*main) => Verdict::Refused(Refusal::NotSent),
+        Verdict::Run {
+            how: How::Cmux(call),
+            ..
+        } => match call.run(CMUX_WAIT) {
+            Ok(_) => verdict.clone(),
+            Err(said) => Verdict::Declined(said),
+        },
         verdict => verdict.clone(),
     }
 }
@@ -431,7 +489,7 @@ fn run_targets<'a>(verdicts: impl Iterator<Item = &'a Verdict>) -> Vec<ProcKey> 
     verdicts
         .flat_map(|v| match v {
             Verdict::Run { targets, .. } => targets.as_slice(),
-            Verdict::Keep | Verdict::Refused(_) => &[],
+            Verdict::Keep | Verdict::Refused(_) | Verdict::Declined(_) => &[],
         })
         .copied()
         .filter(|&key| seen.insert(key))
@@ -523,14 +581,17 @@ fn poll(limit: Duration, mut done: impl FnMut() -> bool) {
 mod tests {
     use std::time::Duration;
 
+    use crate::cmux::Cmux;
     use crate::fixture::{self, ME, key, spec, tree};
     use crate::model::{
-        Action, AppMeta, Bytes, Inventory, Item, ItemId, Kind, Pid, Proc, ProcKey, Protected,
-        Snapshot, StartTime,
+        Action, AppMeta, Bytes, CmuxTab, Inventory, Item, ItemId, Kind, Pid, Proc, ProcKey,
+        Protected, Snapshot, StartTime,
     };
     use crate::run::Run;
 
-    use super::{Decision, How, Outcome, Refusal, Request, Verdict, execute, plan, preview};
+    use super::{
+        Decision, How, Outcome, Refusal, Request, Verdict, execute, plan, preview, runs_on,
+    };
 
     /// The standard machine, where this process 106 runs inside the agent
     /// session 103 below the terminal 100. The dev server 200 also has a
@@ -814,6 +875,7 @@ mod tests {
             [
                 Outcome::WouldRun {
                     pids: [200, 201, 203, 202, 206].map(Pid).to_vec(),
+                    call: None,
                 },
                 Outcome::Kept,
                 Outcome::Refused {
@@ -870,10 +932,128 @@ mod tests {
         assert_eq!(decisions, [refused(Refusal::CurrentSession)]);
     }
 
+    /// The standard machine with cmux running (700) and an agent session
+    /// 800 started in its tab, under a shell 801.
+    fn in_cmux(cmux_running: bool) -> (Snapshot, Inventory) {
+        let mut procs = fixture::procs();
+        procs.extend(
+            [
+                spec(801, 100, "/bin/zsh", &["-zsh"]).cmux("S-800", "W-1"),
+                spec(800, 801, "/home/u/.local/bin/claude", &["claude"]).cmux("S-800", "W-1"),
+                spec(802, 800, "/usr/local/bin/node", &["node", "mcp.js"]).cmux("S-800", "W-1"),
+            ]
+            .map(Proc::from),
+        );
+        if cmux_running {
+            procs.push(spec(700, 1, "/Applications/cmux.app/Contents/MacOS/cmux", &[]).into());
+        }
+        let snapshot = fixture::snapshot(procs);
+        let inventory = fixture::inventory(&snapshot);
+        (snapshot, inventory)
+    }
+
+    fn decide_in(machine: &(Snapshot, Inventory), requests: &[&str]) -> Vec<Decision> {
+        let requests: Vec<Request> = requests.iter().map(|r| r.parse().unwrap()).collect();
+        plan(&machine.1, &machine.0, &requests)
+    }
+
+    fn tab() -> CmuxTab {
+        CmuxTab {
+            surface: "S-800".into(),
+            workspace: "W-1".into(),
+        }
+    }
+
     #[test]
-    fn reports_allowed_actions_not_built_yet() {
-        let decisions = decide(&machine(), &[&format!("{}=hibernate", tree(300))]);
-        assert_eq!(decisions, [refused(Refusal::Unsupported)]);
+    fn a_session_in_cmux_hibernates_and_closes_through_cmux() {
+        let machine = in_cmux(true);
+        let cmux = Cmux::at("/Applications/cmux.app".into());
+        let decisions = decide_in(
+            &machine,
+            &[
+                &format!("{}=hibernate", tree(800)),
+                &format!("{}=close", tree(800)),
+            ],
+        );
+        assert_eq!(
+            decisions,
+            [
+                run(How::Cmux(cmux.hibernate(&tab())), &[800, 802]),
+                run(How::Cmux(cmux.close(&tab())), &[800, 802]),
+            ]
+        );
+        let preview = preview(&decisions);
+        assert_eq!(
+            preview,
+            [
+                Outcome::WouldRun {
+                    pids: vec![Pid(800), Pid(802)],
+                    call: Some(
+                        "/Applications/cmux.app/Contents/Resources/bin/cmux agent-hibernation hibernate S-800 --workspace W-1"
+                            .into()
+                    ),
+                },
+                Outcome::WouldRun {
+                    pids: vec![Pid(800), Pid(802)],
+                    call: Some(
+                        "/Applications/cmux.app/Contents/Resources/bin/cmux close-surface --surface S-800 --workspace W-1 --force"
+                            .into()
+                    ),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_session_outside_cmux_cannot_hibernate_and_closes_by_signal() {
+        for (machine, session) in [(in_cmux(true), 300), (in_cmux(false), 800)] {
+            let decisions = decide_in(
+                &machine,
+                &[
+                    &format!("{}=hibernate", tree(session)),
+                    &format!("{}=close", tree(session)),
+                ],
+            );
+            let targets: &[i32] = if session == 300 { &[300] } else { &[800, 802] };
+            assert_eq!(
+                decisions,
+                [refused(Refusal::Unsupported), run(How::Signal, targets)],
+                "session {session}: outside cmux, or in a tab with no cmux running"
+            );
+        }
+        let (_, inventory) = in_cmux(true);
+        let session = |pid| {
+            let id = tree(pid);
+            inventory.items.iter().find(|i| i.id == id).unwrap()
+        };
+        assert!(runs_on(session(800), Action::Hibernate));
+        assert!(!runs_on(session(300), Action::Hibernate));
+        assert!(runs_on(session(300), Action::Close));
+    }
+
+    /// The fixture's processes started in 2033, so none of them runs and no
+    /// real cmux exists at this bundle: the call fails to start, as a call
+    /// cmux turns down fails, and nothing waits on the session.
+    #[test]
+    fn a_call_cmux_does_not_take_is_declined_with_what_was_said_and_waits_on_nothing() {
+        let gone = Cmux::at("/nonexistent/cmux.app".into());
+        let decisions = [run(How::Cmux(gone.hibernate(&tab())), &[800, 802]), kept()];
+        let started = std::time::Instant::now();
+        let outcomes = execute(&decisions, Duration::from_secs(5), true);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let Outcome::Declined { reason } = &outcomes[0] else {
+            panic!("{outcomes:?}");
+        };
+        assert!(
+            reason.starts_with("/nonexistent/cmux.app/Contents/Resources/bin/cmux: "),
+            "{reason}"
+        );
+        assert_eq!(outcomes[1], Outcome::Kept);
+        assert!(!outcomes[0].succeeded());
     }
 
     #[test]
@@ -890,7 +1070,7 @@ mod tests {
                 assert_eq!(
                     decision == refused(Refusal::Unsupported),
                     kind.actions().contains(&action) && action == Action::Hibernate,
-                    "{kind:?} {action:?}: {decision:?}, while hibernate is not built"
+                    "{kind:?} {action:?}: {decision:?}, outside cmux"
                 );
             }
         }

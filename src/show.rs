@@ -50,19 +50,22 @@ pub fn session(item: &Item) -> String {
 }
 
 /// One `apply` result: `<id> <action>: <outcome>`. Quit and restart ask an
-/// app to quit and never signal it, so their lines say so.
+/// app to quit and never signal it, and a dry run of a session in cmux
+/// prints the cmux command line it would run, so their lines say so.
 pub fn outcome(id: &ItemId, action: Action, outcome: &Outcome, forced: bool) -> String {
     let head = format!("{id} {action}");
     let app = matches!(action, Action::Quit | Action::Restart);
     let restart = action == Action::Restart;
     let either = |restarted: &'static str| if restart { restarted } else { "" };
     match outcome {
-        Outcome::Done { pids: ended } if app => format!(
+        Outcome::Done { pids: ended } if action == Action::Kill => {
+            format!("{head}: done, signalled {}", pids(ended))
+        }
+        Outcome::Done { pids: ended } => format!(
             "{head}: done, ended {}{}",
             pids(ended),
             either(" and opened it again")
         ),
-        Outcome::Done { pids: ended } => format!("{head}: done, signalled {}", pids(ended)),
         Outcome::Survived { pids: alive } if app && alive.is_empty() => {
             format!("{head}: quit, but did not reopen")
         }
@@ -83,16 +86,24 @@ pub fn outcome(id: &ItemId, action: Action, outcome: &Outcome, forced: bool) -> 
             "{head}: survived, still running {} (--force sends SIGKILL)",
             pids(alive)
         ),
-        Outcome::WouldRun { pids: targets } if app => format!(
+        Outcome::WouldRun {
+            pids: targets,
+            call: Some(call),
+        } => format!(
+            "{head}: would run, {call}\n  then wait for {} to end",
+            pids(targets)
+        ),
+        Outcome::WouldRun { pids: targets, .. } if app => format!(
             "{head}: would run, quitting {}{}",
             pids(targets),
             either(" and opening it again")
         ),
-        Outcome::WouldRun { pids: targets } => {
+        Outcome::WouldRun { pids: targets, .. } => {
             format!("{head}: would run, signalling {}", pids(targets))
         }
         Outcome::Kept => format!("{head}: kept"),
         Outcome::Refused { reason } => format!("{head}: refused, {reason}"),
+        Outcome::Declined { reason } => format!("{head}: declined by cmux: {reason}"),
     }
 }
 
@@ -148,7 +159,7 @@ mod tests {
             (
                 Refusal::Unsupported,
                 "unsupported",
-                "not built yet, or there is no app process to ask",
+                "hibernate needs a session in a cmux tab with cmux running, and quit an app process to ask",
             ),
             (
                 Refusal::NotSent,
@@ -166,6 +177,45 @@ mod tests {
                 json!({"outcome": "refused", "reason": name})
             );
         }
+    }
+
+    #[test]
+    fn a_session_in_cmux_shows_the_call_and_what_cmux_said_while_json_keeps_its_shape() {
+        let id: ItemId = "tree:12@345".parse().unwrap();
+        let would = Outcome::WouldRun {
+            pids: vec![Pid(12), Pid(13)],
+            call: Some("/c/cmux agent-hibernation hibernate S --workspace W".into()),
+        };
+        assert_eq!(
+            outcome(&id, Action::Hibernate, &would, false),
+            "tree:12@345 hibernate: would run, /c/cmux agent-hibernation hibernate S --workspace W\n  then wait for 12,13 to end"
+        );
+        assert_eq!(
+            serde_json::to_value(&would).unwrap(),
+            json!({"outcome": "would_run", "pids": [12, 13]})
+        );
+        let declined = Outcome::Declined {
+            reason: "Error: the agent is busy".into(),
+        };
+        assert_eq!(
+            outcome(&id, Action::Hibernate, &declined, false),
+            "tree:12@345 hibernate: declined by cmux: Error: the agent is busy"
+        );
+        assert_eq!(
+            serde_json::to_value(&declined).unwrap(),
+            json!({"outcome": "declined", "reason": "Error: the agent is busy"})
+        );
+        let closed = Outcome::Done {
+            pids: vec![Pid(12)],
+        };
+        assert_eq!(
+            outcome(&id, Action::Close, &closed, false),
+            "tree:12@345 close: done, ended 12"
+        );
+        assert_eq!(
+            outcome(&id, Action::Kill, &closed, false),
+            "tree:12@345 kill: done, signalled 12"
+        );
     }
 
     #[test]

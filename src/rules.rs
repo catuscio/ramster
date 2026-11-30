@@ -138,7 +138,9 @@ const fn past_threshold(kind: Kind) -> &'static [Action] {
 #[cfg(test)]
 mod tests {
     use crate::fixture;
-    use crate::model::{Action, AppMeta, Bytes, Item, ItemId, ItemKey, Kind, Pid, ProcKey};
+    use crate::model::{
+        Action, AppMeta, Bytes, CmuxTab, Item, ItemId, ItemKey, Kind, Pid, ProcKey,
+    };
     use crate::model::{Protected, StartTime};
 
     use crate::units::{DAY, GIB, HOUR};
@@ -205,10 +207,22 @@ mod tests {
         }
     }
 
+    /// A session outside cmux.
     fn session(idle_secs: Option<u64>) -> Item {
         Item {
             idle_secs,
             ..item(Kind::AgentSession)
+        }
+    }
+
+    /// A session in a cmux tab, where it can hibernate.
+    fn in_cmux(idle_secs: Option<u64>) -> Item {
+        Item {
+            cmux: Some(CmuxTab {
+                surface: "S".into(),
+                workspace: "W".into(),
+            }),
+            ..session(idle_secs)
         }
     }
 
@@ -250,23 +264,33 @@ mod tests {
         assert_eq!(picked(server(0, None), &zero), Action::Kill);
     }
 
-    /// An idle session's threshold asks only for hibernate, which is not
-    /// built yet: today every session keeps, and none is ever closed.
+    /// An idle session's threshold asks only for hibernate, which runs only
+    /// in a cmux tab: a session outside cmux keeps, and none is ever closed.
     #[test]
-    fn an_idle_session_keeps_while_hibernate_is_not_built() {
+    fn an_idle_session_in_cmux_hibernates_and_one_outside_keeps() {
         let rules = Rules::default();
         assert_eq!(
-            picked(session(Some(3 * DAY)), &rules),
-            Action::Keep,
+            picked(in_cmux(Some(3 * DAY)), &rules),
+            Action::Hibernate,
             "at 3 days"
         );
-        assert_eq!(picked(session(Some(3 * DAY - 1)), &rules), Action::Keep);
-        assert_eq!(picked(session(Some(300 * DAY)), &rules), Action::Keep);
-        assert_eq!(picked(session(None), &rules), Action::Keep);
+        assert_eq!(picked(in_cmux(Some(3 * DAY - 1)), &rules), Action::Keep);
+        assert_eq!(picked(in_cmux(Some(300 * DAY)), &rules), Action::Hibernate);
+        assert_eq!(
+            picked(in_cmux(None), &rules),
+            Action::Keep,
+            "idle for an unknown time"
+        );
+        assert_eq!(
+            picked(session(Some(300 * DAY)), &rules),
+            Action::Keep,
+            "outside cmux it cannot hibernate, and the threshold never closes"
+        );
         let eager = Rules {
             agent_idle_days: 0,
             ..Rules::default()
         };
+        assert_eq!(picked(in_cmux(Some(0)), &eager), Action::Hibernate);
         assert_eq!(picked(session(Some(300 * DAY)), &eager), Action::Keep);
     }
 
@@ -336,17 +360,31 @@ mod tests {
             picked(other.clone(), &with_pin(&other, Pin::Clean)),
             Action::Kill
         );
-        let idle = session(Some(300 * DAY));
+        let idle = in_cmux(Some(300 * DAY));
         assert_eq!(
             picked(idle.clone(), &with_pin(&idle, Pin::Keep)),
-            Action::Keep
+            Action::Keep,
+            "keep over the idle threshold"
+        );
+        let protected = Item {
+            protected: Some(Protected::CurrentSession),
+            ..idle
+        };
+        assert_eq!(
+            picked(protected, &Rules::default()),
+            Action::Keep,
+            "the session ramster runs in never hibernates"
         );
     }
 
-    /// The clean list asks a session to hibernate and else to close; while
-    /// hibernate is not built, it closes.
+    /// The clean list asks a session to hibernate and else to close.
     #[test]
-    fn the_clean_list_closes_a_session_while_hibernate_is_not_built() {
+    fn the_clean_list_hibernates_a_session_in_cmux_and_closes_one_outside() {
+        let tabbed = in_cmux(None);
+        assert_eq!(
+            picked(tabbed.clone(), &with_pin(&tabbed, Pin::Clean)),
+            Action::Hibernate
+        );
         let busy = session(None);
         assert_eq!(
             picked(busy.clone(), &with_pin(&busy, Pin::Clean)),
@@ -405,12 +443,20 @@ mod tests {
             messengers: vec!["Thing".into()],
             ..Rules::default()
         };
-        for kind in Kind::ALL {
-            let past = Item {
+        let tabbed = Item {
+            cpu_pct: Some(0.0),
+            ..in_cmux(Some(0))
+        };
+        for past in Kind::ALL
+            .map(|kind| Item {
                 cpu_pct: Some(0.0),
                 idle_secs: Some(0),
                 ..item(kind)
-            };
+            })
+            .into_iter()
+            .chain([tabbed])
+        {
+            let kind = past.kind;
             for rules in [eager.clone(), with_pin(&past, Pin::Clean)] {
                 let action = picked(past.clone(), &rules);
                 assert!(kind.actions().contains(&action), "{kind:?} {action:?}");

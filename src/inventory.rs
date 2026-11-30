@@ -460,6 +460,7 @@ impl Ctx<'_> {
             preselected: Action::Keep,
             agent,
             app: None,
+            cmux: own.cmux.clone().filter(|_| kind == Kind::AgentSession),
         })
     }
 
@@ -537,6 +538,7 @@ impl Ctx<'_> {
             preselected: Action::Keep,
             agent: None,
             app,
+            cmux: None,
         }
     }
 
@@ -634,8 +636,8 @@ mod tests {
 
     use crate::fixture::{self, NOW, key, procs, server_key, snapshot, spec, start, tree};
     use crate::model::{
-        AgentMeta, AgentStatus, AppMeta, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Pid, Proc,
-        Protected, Snapshot, StartTime, Zone,
+        AgentMeta, AgentStatus, AppMeta, Bytes, CmuxTab, Inventory, Item, ItemId, ItemKey, Kind,
+        Pid, Proc, Protected, Snapshot, StartTime, Zone,
     };
 
     use crate::units::{GIB, HOUR, MB};
@@ -993,6 +995,42 @@ mod tests {
         )]);
         let inv = build(&Tree::new(&now), None, &busy);
         assert_eq!(item(&inv, &tree(103).to_string()).idle_secs, None);
+    }
+
+    #[test]
+    fn a_session_started_in_cmux_carries_its_tab_and_others_carry_none() {
+        let mut procs = procs();
+        procs.extend(
+            [
+                spec(801, 100, "/bin/zsh", &["-zsh"])
+                    .tty("ttys004")
+                    .cmux("S-801", "W-1"),
+                spec(800, 801, "/home/u/.local/bin/claude", &["claude"])
+                    .tty("ttys004")
+                    .cmux("S-801", "W-1"),
+                spec(810, 1, "/usr/local/bin/node", &["node", "/home/u/api/a.js"])
+                    .cwd("/home/u/api")
+                    .ports(&[4000])
+                    .cmux("S-810", "W-1"),
+            ]
+            .map(Proc::from),
+        );
+        let inv = fixture::inventory(&snapshot(procs));
+        let tab = |pid| item(&inv, &tree(pid).to_string()).cmux.clone();
+        assert_eq!(
+            tab(800),
+            Some(CmuxTab {
+                surface: "S-801".into(),
+                workspace: "W-1".into(),
+            })
+        );
+        assert_eq!(tab(300), None, "a session outside cmux");
+        assert_eq!(tab(810), None, "only sessions carry their tab");
+        let json = serde_json::to_value(item(&inv, &tree(800).to_string())).unwrap();
+        assert_eq!(
+            json["cmux"],
+            serde_json::json!({"surface": "S-801", "workspace": "W-1"})
+        );
     }
 
     #[test]

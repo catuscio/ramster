@@ -2,17 +2,21 @@
 //! where the compiler lets `unsafe` code in.
 #![allow(unsafe_code)]
 
+mod alert;
 mod apps;
 mod gpu;
 mod host;
 mod kill;
 mod owned;
 mod procs;
+mod restart;
 mod zones;
 
+pub use alert::{Answer, alert, notice};
 pub use apps::{open_app, quit_app};
 pub use kill::{Signal, signal};
 pub use procs::{executables, running};
+pub use restart::restart;
 
 use std::ffi::{CStr, c_char, c_int};
 use std::mem::{MaybeUninit, size_of};

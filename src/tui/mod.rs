@@ -43,15 +43,7 @@ const POP_TITLE: &str = "\x1b[23;0t";
 /// when one is due, and one after a run that ends a process. The colors are
 /// what `NO_COLOR` and `COLORTERM` ask for.
 pub fn run(rules: Rules, path: PathBuf, history: &Path) -> ExitCode {
-    let theme = Theme::detect(
-        std::env::var_os("NO_COLOR").as_deref(),
-        std::env::var_os("COLORTERM").as_deref(),
-    );
-    let picked = match Screen::open() {
-        Ok(mut screen) => pick(&mut screen.0, theme, rules, &path, history),
-        Err(e) => Err(e),
-    };
-    match picked {
+    match choose(rules, &path, history, false) {
         Ok(None) => ExitCode::SUCCESS,
         Ok(Some(requests)) => apply(&requests, history),
         Err(e) => {
@@ -59,6 +51,24 @@ pub fn run(rules: Rules, path: PathBuf, history: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Shows the list on the terminal until the person quits (`None`) or
+/// confirms, and returns what they confirmed without running it. With
+/// `restart`, the screen says a restart follows and confirms even when
+/// nothing is chosen, as `ramster reboot` asks.
+pub fn choose(
+    rules: Rules,
+    path: &Path,
+    history: &Path,
+    restart: bool,
+) -> io::Result<Option<Vec<Request>>> {
+    let theme = Theme::detect(
+        std::env::var_os("NO_COLOR").as_deref(),
+        std::env::var_os("COLORTERM").as_deref(),
+    );
+    let mut screen = Screen::open()?;
+    pick(&mut screen.0, theme, rules, path, history, restart)
 }
 
 /// The terminal in raw mode on the alternate screen, titled `🐹 RAMster`
@@ -103,12 +113,14 @@ fn pick(
     rules: Rules,
     path: &Path,
     history: &Path,
+    restart: bool,
 ) -> io::Result<Option<Vec<Request>>> {
     let mut transcripts = Transcripts::default();
     let (snapshot, inventory) = run::measure(&mut transcripts);
     let _ = history::append_if_due(history, &held::sample(&snapshot, &inventory));
     let samples = history::read(history).unwrap_or_default();
     let mut state = State::new(snapshot, inventory, rules, terminal.size()?);
+    state.restart = restart;
     let _ = update(&mut state, Event::Samples(samples));
     let mut due = Instant::now() + REFRESH;
     loop {

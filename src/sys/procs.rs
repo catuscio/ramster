@@ -4,7 +4,7 @@ use std::mem::{MaybeUninit, offset_of, size_of};
 use std::path::PathBuf;
 use std::ptr;
 
-use crate::model::{Bytes, OwnProc, Pid, Proc, ProcKey, StartTime};
+use crate::model::{Bytes, CmuxTab, OwnProc, Pid, Proc, ProcKey, StartTime};
 
 use super::{c_path, c_text, sysctl_value};
 
@@ -204,16 +204,18 @@ impl OwnReader {
     fn read(&mut self, k: &KinfoProc) -> Option<OwnProc> {
         let pid = k.p_pid;
         let usage = rusage(pid)?;
+        let Procargs { args, cmux } = self.procargs_of(pid);
         Some(OwnProc {
             start: start(k),
             tty: (k.e_tdev != NODEV)
                 .then(|| self.tty_name(k.e_tdev))
                 .flatten(),
-            args: self.args(pid),
+            args,
             cwd: cwd(pid),
             footprint: Bytes(usage.ri_phys_footprint),
             cpu_time_ns: self.mach_to_ns(usage.ri_user_time + usage.ri_system_time),
             listen_ports: listen_ports(pid),
+            cmux,
         })
     }
 
@@ -241,7 +243,7 @@ impl OwnReader {
             .clone()
     }
 
-    fn args(&mut self, pid: c_int) -> Vec<String> {
+    fn procargs_of(&mut self, pid: c_int) -> Procargs {
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
         let mut size = self.procargs.len();
         // SAFETY: `mib` holds the 3 names passed, `procargs` has room for the
@@ -257,10 +259,19 @@ impl OwnReader {
             )
         };
         if rc != 0 {
-            return Vec::new();
+            return Procargs::default();
         }
         parse_procargs(&self.procargs[..size])
     }
+}
+
+/// What a snapshot keeps of a `KERN_PROCARGS2` buffer.
+#[derive(Debug, Default, PartialEq)]
+struct Procargs {
+    args: Vec<String>,
+    /// From the two cmux variables of the environment, when both are set.
+    /// The rest of the environment can hold secrets and is never read.
+    cmux: Option<CmuxTab>,
 }
 
 fn rusage(pid: c_int) -> Option<libc::rusage_info_v2> {
@@ -298,10 +309,11 @@ fn cwd(pid: c_int) -> Option<PathBuf> {
 }
 
 /// `KERN_PROCARGS2` layout: native-endian `argc`, the exec path, NUL padding,
-/// then `argc` NUL-terminated arguments, then the environment.
-fn parse_procargs(buf: &[u8]) -> Vec<String> {
+/// then `argc` NUL-terminated arguments, then the environment's `KEY=value`
+/// strings up to an empty one or the end.
+fn parse_procargs(buf: &[u8]) -> Procargs {
     let Some((argc, rest)) = buf.split_first_chunk::<4>() else {
-        return Vec::new();
+        return Procargs::default();
     };
     let argc = i32::from_ne_bytes(*argc).max(0) as usize;
     let after_exec = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
@@ -310,12 +322,28 @@ fn parse_procargs(buf: &[u8]) -> Vec<String> {
     let mut args = Vec::new();
     while args.len() < argc {
         let Some(end) = rest.iter().position(|&b| b == 0) else {
-            break;
+            return Procargs { args, cmux: None };
         };
         args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
         rest = &rest[end + 1..];
     }
-    args
+    let (mut surface, mut workspace) = (None, None);
+    for entry in rest.split(|&b| b == 0).take_while(|e| !e.is_empty()) {
+        if let Some(value) = entry.strip_prefix(b"CMUX_SURFACE_ID=") {
+            surface = Some(value);
+        } else if let Some(value) = entry.strip_prefix(b"CMUX_WORKSPACE_ID=") {
+            workspace = Some(value);
+        }
+    }
+    let text = |value: &[u8]| String::from_utf8_lossy(value).into_owned();
+    let cmux = match (surface, workspace) {
+        (Some(s), Some(w)) if !s.is_empty() && !w.is_empty() => Some(CmuxTab {
+            surface: text(s),
+            workspace: text(w),
+        }),
+        _ => None,
+    };
+    Procargs { args, cmux }
 }
 
 fn listen_ports(pid: c_int) -> Vec<u16> {
@@ -405,6 +433,8 @@ const _: () = assert!(offset_of!(TcpSockInfo, tcpsi_state) == 80);
 
 #[cfg(test)]
 mod tests {
+    use crate::model::CmuxTab;
+
     use super::parse_procargs;
 
     fn buf(argc: i32, body: &[u8]) -> Vec<u8> {
@@ -413,24 +443,74 @@ mod tests {
         out
     }
 
+    fn args(raw: &[u8]) -> Vec<String> {
+        parse_procargs(raw).args
+    }
+
     #[test]
     fn reads_argv_after_exec_path_and_padding() {
         let raw = buf(
             3,
             b"/usr/bin/python3\0\0\0\0python3\0-m\0http.server\0PATH=/bin\0HOME=/x\0",
         );
-        assert_eq!(parse_procargs(&raw), ["python3", "-m", "http.server"]);
+        assert_eq!(args(&raw), ["python3", "-m", "http.server"]);
     }
 
     #[test]
     fn keeps_empty_and_spaced_arguments() {
         let raw = buf(4, b"/bin/echo\0\0echo\0\0a b\0c\0ENV=1\0");
-        assert_eq!(parse_procargs(&raw), ["echo", "", "a b", "c"]);
+        assert_eq!(args(&raw), ["echo", "", "a b", "c"]);
     }
 
     #[test]
     fn stops_at_truncated_buffer() {
-        assert!(parse_procargs(&[1, 0]).is_empty());
-        assert_eq!(parse_procargs(&buf(2, b"/bin/sh\0sh\0")), ["sh"]);
+        assert!(args(&[1, 0]).is_empty());
+        assert_eq!(args(&buf(2, b"/bin/sh\0sh\0")), ["sh"]);
+    }
+
+    #[test]
+    fn a_process_started_in_cmux_carries_its_tab_and_one_outside_does_not() {
+        let tab = |raw: &[u8]| parse_procargs(&buf(1, raw)).cmux;
+        assert_eq!(
+            tab(b"/bin/zsh\0\0zsh\0SECRET=x\0CMUX_WORKSPACE_ID=W-1\0TERM=y\0CMUX_SURFACE_ID=S-2\0\0executable_path=/bin/zsh\0"),
+            Some(CmuxTab {
+                surface: "S-2".into(),
+                workspace: "W-1".into(),
+            })
+        );
+        assert_eq!(
+            tab(b"/bin/zsh\0\0zsh\0PATH=/bin\0HOME=/x\0"),
+            None,
+            "not in cmux"
+        );
+        assert_eq!(
+            tab(b"/bin/zsh\0\0zsh\0CMUX_SURFACE_ID=S-2\0"),
+            None,
+            "a surface without its workspace"
+        );
+        assert_eq!(
+            tab(b"/bin/zsh\0\0zsh\0CMUX_SURFACE_ID=\0CMUX_WORKSPACE_ID=W-1\0"),
+            None,
+            "an empty surface"
+        );
+        assert_eq!(
+            tab(b"/bin/zsh\0\0zsh\0PATH=/bin\0\0CMUX_SURFACE_ID=S\0CMUX_WORKSPACE_ID=W\0"),
+            None,
+            "past the empty string that ends the environment"
+        );
+        assert_eq!(
+            tab(b"/bin/zsh\0\0zsh"),
+            None,
+            "an argument cut short leaves no environment"
+        );
+        assert_eq!(
+            parse_procargs(&buf(
+                2,
+                b"/bin/x\0\0x\0CMUX_SURFACE_ID=S\0CMUX_WORKSPACE_ID=W\0"
+            ))
+            .cmux,
+            None,
+            "the second argument is not the environment"
+        );
     }
 }

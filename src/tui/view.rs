@@ -313,7 +313,12 @@ fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let height = (pending.len() as u16).saturating_add(4).min(area.height);
     let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
     frame.render_widget(Clear, popup);
-    let block = rounded(theme).title(Text::styled(" Run these? ", theme.label()));
+    let question = if state.restart {
+        " Run these, then restart? "
+    } else {
+        " Run these? "
+    };
+    let block = rounded(theme).title(Text::styled(question, theme.label()));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     let [_, slot_x, _, by_x, _, title_x, _, detail_x, _, size_x, _] = Layout::horizontal([
@@ -383,7 +388,14 @@ fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
         .fold((0, Bytes(0)), |(n, b), &(count, bytes)| {
             (n + count, b + bytes)
         });
-    let total = format!(" Releases about {bytes} from {}", show::processes(procs));
+    let total = match (state.restart, pending.is_empty()) {
+        (true, true) => " Cleans nothing, then restarts this Mac".to_owned(),
+        (true, false) => format!(
+            " Releases about {bytes} from {}, then restarts this Mac",
+            show::processes(procs)
+        ),
+        (false, _) => format!(" Releases about {bytes} from {}", show::processes(procs)),
+    };
     let line = Rect {
         y: y + 1,
         height: 1,
@@ -407,6 +419,11 @@ fn status_line(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let text = match state.mode {
         Mode::Filter => format!(" /{}", state.filter),
         _ if !state.filter.is_empty() => format!(" filter: {}  (esc clears)", state.filter),
+        _ if state.restart => {
+            let text = " A restart follows: enter runs the choices, then restarts this Mac";
+            frame.render_widget(Text::styled(text, theme.alert()), area);
+            return;
+        }
         _ => return,
     };
     let width = Span::raw(&text).width() as u16;
@@ -420,6 +437,13 @@ fn status_line(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
 /// least come last.
 fn keys(state: &State) -> Vec<(&'static str, &'static str)> {
     match state.mode {
+        Mode::Confirm if state.restart => {
+            vec![
+                ("y/enter", "run and restart"),
+                ("n/esc", "back"),
+                ("q", "quit"),
+            ]
+        }
         Mode::Confirm => vec![("y/enter", "run"), ("n/esc", "back"), ("q", "quit")],
         Mode::Filter => vec![
             ("", "type to filter"),
@@ -850,6 +874,30 @@ mod tests {
         let lines = screen(&draw(&s, 100, 30));
         find(&lines, "web  server.js");
         find(&lines, "Refactor billing");
+    }
+
+    #[test]
+    fn before_a_restart_the_screen_says_one_follows() {
+        let mut s = tall();
+        s.restart = true;
+        let lines = screen(&draw(&s, 100, 30));
+        find(
+            &lines,
+            " A restart follows: enter runs the choices, then restarts this Mac",
+        );
+        send(&mut s, key(KeyCode::Enter));
+        let lines = screen(&draw(&s, 100, 30));
+        find(&lines, "╭ Run these, then restart? ─");
+        find(&lines, " Cleans nothing, then restarts this Mac");
+        find(&lines, "y/enter run and restart");
+        send(&mut s, key(KeyCode::Esc));
+        choose(&mut s, &tree(200), 1);
+        send(&mut s, key(KeyCode::Enter));
+        let lines = screen(&draw(&s, 100, 30));
+        find(
+            &lines,
+            " Releases about 350M from 2 processes, then restarts this Mac",
+        );
     }
 
     #[test]

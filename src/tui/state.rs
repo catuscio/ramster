@@ -96,6 +96,9 @@ pub struct State {
     /// confirmation opens and again on each refresh while it is open; empty
     /// while it is closed.
     pub pending: Vec<Pending>,
+    /// A restart follows a confirmation, as `ramster reboot` opens the
+    /// list; it confirms even with nothing chosen.
+    pub restart: bool,
 }
 
 /// Where one list stands.
@@ -298,6 +301,7 @@ impl State {
             samples: Vec::new(),
             size,
             pending: Vec::new(),
+            restart: false,
         };
         state.choices = state.chosen_again();
         state.tab = Tab::ALL
@@ -685,13 +689,13 @@ impl State {
             .collect()
     }
 
-    /// Restores what every event must leave true: confirming needs a choice,
-    /// and in every list of `views()` the cursor is on a shown selectable row
+    /// Restores what every event must leave true: confirming needs a choice
+    /// unless a restart follows, and in every list of `views()` the cursor is on a shown selectable row
     /// (the one at or after its line in `before` when its own row went away),
     /// and the cursor's line, with its section header and column titles when
     /// it is the first row, is on screen.
     fn settle(&mut self, before: &[(View, usize)]) {
-        if self.mode == Mode::Confirm && self.chosen().is_empty() {
+        if self.mode == Mode::Confirm && self.chosen().is_empty() && !self.restart {
             self.mode = Mode::Browse;
         }
         for view in self.views() {
@@ -743,7 +747,7 @@ mod tests {
     use crate::act::Request;
     use crate::fixture::{listing, procs, server_key, spec, start, tree};
     use crate::held::Window;
-    use crate::model::{Action, Bytes, ItemId, ItemKey, Kind, Pid, Proc};
+    use crate::model::{Action, Bytes, CmuxTab, ItemId, ItemKey, Kind, Pid, Proc};
     use crate::rules::Pin;
     use crate::tab::Tab;
 
@@ -838,7 +842,7 @@ mod tests {
         seen
     }
 
-    /// A session offers keep and close while hibernate is not built.
+    /// A session outside cmux offers keep and close.
     #[test]
     fn space_toggles_and_arrows_cycle_through_the_built_actions_only() {
         let mut s = tall();
@@ -1372,9 +1376,37 @@ mod tests {
         assert_eq!(
             s.choice(&tree(300)),
             Action::Keep,
-            "idle 4 days past a 1 day threshold asks to hibernate, not built yet: never close"
+            "idle 4 days past a 1 day threshold asks to hibernate, which needs cmux: never close"
         );
         assert_eq!(s.choice(&tree(400)), Action::Keep, "no rule matches it");
+    }
+
+    #[test]
+    fn a_session_in_cmux_opens_at_hibernate_when_idle_and_offers_it() {
+        let mut machine = procs();
+        let session = machine.iter_mut().find(|p| p.pid == Pid(300)).unwrap();
+        session.own.as_mut().unwrap().cmux = Some(CmuxTab {
+            surface: "S-300".into(),
+            workspace: "W-1".into(),
+        });
+        let (snapshot, inventory) = listing(machine);
+        let mut rules = rules(&[]);
+        rules.agent_idle_days = 1;
+        let mut s = State::new(snapshot, inventory, rules, size(CHROME + 40));
+        assert_eq!(
+            s.choices[&tree(300)],
+            Choice {
+                action: Action::Hibernate,
+                by: By::Rule,
+            }
+        );
+        go_to(&mut s, &tree(300));
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            press(&mut s, &[KeyCode::Right]);
+            seen.push(s.choice(&tree(300)));
+        }
+        assert_eq!(seen, [Action::Close, Action::Keep, Action::Hibernate]);
     }
 
     #[test]
@@ -1525,6 +1557,19 @@ mod tests {
         let mut quit = tall();
         press(&mut quit, &[KeyCode::Char(' '), KeyCode::Enter]);
         assert_eq!(press(&mut quit, &[KeyCode::Char('q')]), [Effect::Quit]);
+    }
+
+    #[test]
+    fn before_a_restart_the_confirmation_opens_with_nothing_chosen_and_runs_nothing() {
+        let mut s = tall();
+        s.restart = true;
+        assert_eq!(press(&mut s, &[KeyCode::Enter]), [Effect::None]);
+        assert_eq!(s.mode, Mode::Confirm);
+        assert!(s.pending.is_empty());
+        assert_eq!(
+            press(&mut s, &[KeyCode::Char('y')]),
+            [Effect::Run(Vec::new())]
+        );
     }
 
     #[test]
