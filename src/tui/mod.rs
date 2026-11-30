@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod fixture;
 mod state;
+mod tab;
 mod title;
 mod view;
 
