@@ -5,9 +5,7 @@
 
 use crate::model::{Bytes, Inventory, ItemId, Sample, Snapshot};
 use crate::tab::Tab;
-
-const HOUR: u64 = 3600;
-const DAY: u64 = 24 * HOUR;
+use crate::units::DAY;
 
 /// The chart's time span, in the order `]` steps through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,29 +276,28 @@ impl Holders {
 
 #[cfg(test)]
 mod tests {
+    use crate::fixture::{NOW, listing, procs};
     use crate::model::{Bytes, Inventory, ItemId, Kind, Leak, Sample, Snapshot, StartTime};
     use crate::tab::Tab;
-    use crate::tui::fixture::{DAY, MB, NOW, listing, procs};
+    use crate::units::{DAY, GIB, HOUR, MB};
 
     use super::{Part, Window, measured, now, sample, series};
 
-    const GB: u64 = 1 << 30;
-
-    /// The fixture machine with the dev server's tree (350M) started an hour
+    /// The standard machine with the dev server's tree (350M) started an hour
     /// ago, a 2G leak, 5G wired of which 1G is the GPU's, booted 10 days ago.
     fn machine() -> (Snapshot, Inventory) {
         let mut machine = procs();
         for p in machine.iter_mut().filter(|p| [200, 201].contains(&p.pid.0)) {
-            p.own.as_mut().unwrap().start = StartTime(NOW - 3600);
+            p.own.as_mut().unwrap().start = StartTime(NOW - HOUR);
         }
         let (mut snapshot, mut inventory) = listing(machine);
         for host in [&mut snapshot.host, &mut inventory.host] {
-            host.wired = Bytes(5 * GB);
-            host.gpu_alloc = Some(Bytes(GB));
+            host.wired = Bytes(5 * GIB);
+            host.gpu_alloc = Some(Bytes(GIB));
         }
         inventory.leak = Some(Leak {
             zone: "data.kalloc.1024".into(),
-            bytes: Bytes(2 * GB),
+            bytes: Bytes(2 * GIB),
             bytes_per_day: Bytes(0),
         });
         (snapshot, inventory)
@@ -330,20 +327,20 @@ mod tests {
         let (snapshot, inventory) = machine();
         let all: u64 = inventory.items.iter().map(|i| i.footprint.0).sum();
         let held = now(&snapshot, &inventory, none);
-        assert_eq!(held.kept(Part::Leak), 2 * GB);
+        assert_eq!(held.kept(Part::Leak), 2 * GIB);
         assert_eq!(
             held.kept(Part::Kernel),
-            2 * GB,
+            2 * GIB,
             "5G wired - 2G leak - 1G GPU"
         );
-        assert_eq!(held.demand(), 4 * GB + all);
+        assert_eq!(held.demand(), 4 * GIB + all);
         assert_eq!((held.released(), held.after()), (0, held.demand()));
 
         let chosen = only(server(&inventory));
         let held = now(&snapshot, &inventory, chosen);
         assert_eq!(
             held.demand(),
-            4 * GB + all,
+            4 * GIB + all,
             "choosing moves bytes, never adds"
         );
         assert_eq!(held.released(), 350 * MB);
@@ -358,7 +355,7 @@ mod tests {
     #[test]
     fn other_kernel_memory_is_floored_at_zero() {
         let (snapshot, mut inventory) = machine();
-        inventory.host.wired = Bytes(2 * GB + GB / 2);
+        inventory.host.wired = Bytes(2 * GIB + GIB / 2);
         let held = now(&snapshot, &inventory, none);
         assert_eq!(
             held.kept(Part::Kernel),
@@ -370,7 +367,7 @@ mod tests {
         let held = now(&snapshot, &inventory, none);
         assert_eq!(
             (held.kept(Part::Leak), held.kept(Part::Kernel)),
-            (0, 2 * GB + GB / 2)
+            (0, 2 * GIB + GIB / 2)
         );
     }
 
@@ -388,7 +385,7 @@ mod tests {
                 (from, NOW, 48),
                 "{window:?}"
             );
-            assert_eq!(s.ram, 24 * GB);
+            assert_eq!(s.ram, 24 * GIB);
             assert_eq!(
                 s.columns.last(),
                 Some(&now(&snapshot, &inventory, none)),
@@ -438,14 +435,14 @@ mod tests {
         let (snapshot, inventory) = machine();
         let s = series(&snapshot, &inventory, none, Window::Boot, 10);
         let leak: Vec<u64> = s.columns.iter().map(|c| c.kept(Part::Leak)).collect();
-        let line: Vec<u64> = (1..=10).map(|day| 2 * GB * day / 10).collect();
+        let line: Vec<u64> = (1..=10).map(|day| 2 * GIB * day / 10).collect();
         assert_eq!(leak, line, "a tenth more each of the ten days");
-        assert!(s.columns.iter().all(|c| c.kept(Part::Kernel) == 2 * GB));
+        assert!(s.columns.iter().all(|c| c.kept(Part::Kernel) == 2 * GIB));
 
         let s = series(&snapshot, &inventory, none, Window::Week, 7);
         assert_eq!(
             s.columns[0].kept(Part::Leak),
-            2 * GB * 4 / 10,
+            2 * GIB * 4 / 10,
             "4 of 10 days up"
         );
 
@@ -458,15 +455,15 @@ mod tests {
             (0, 0),
             "no kernel memory before boot"
         );
-        assert_eq!(s.columns[2].kept(Part::Leak), GB, "half way from boot");
-        assert_eq!(s.columns[2].kept(Part::Kernel), 2 * GB);
+        assert_eq!(s.columns[2].kept(Part::Leak), GIB, "half way from boot");
+        assert_eq!(s.columns[2].kept(Part::Kernel), 2 * GIB);
     }
 
     #[test]
     fn a_sample_is_the_host_and_what_holds_memory_now_and_demand_is_their_sum() {
         let (snapshot, mut inventory) = machine();
-        inventory.host.compressed = Bytes(3 * GB);
-        inventory.host.swap_used = Bytes(GB / 2);
+        inventory.host.compressed = Bytes(3 * GIB);
+        inventory.host.swap_used = Bytes(GIB / 2);
         let all: u64 = inventory.items.iter().map(|i| i.footprint.0).sum();
         let tab = |tab: Tab| Bytes(footprints(&inventory, tab));
         let taken = sample(&snapshot, &inventory);
@@ -475,17 +472,17 @@ mod tests {
             Sample {
                 at: NOW,
                 boot: NOW - 10 * DAY,
-                ram: Bytes(24 * GB),
-                wired: Bytes(5 * GB),
-                compressed: Bytes(3 * GB),
-                swap_used: Bytes(GB / 2),
-                leak: Bytes(2 * GB),
-                other_kernel: Bytes(2 * GB),
+                ram: Bytes(24 * GIB),
+                wired: Bytes(5 * GIB),
+                compressed: Bytes(3 * GIB),
+                swap_used: Bytes(GIB / 2),
+                leak: Bytes(2 * GIB),
+                other_kernel: Bytes(2 * GIB),
                 sessions: tab(Tab::Sessions),
                 dev: tab(Tab::Dev),
                 apps: tab(Tab::Apps),
                 system: tab(Tab::System),
-                demand: Bytes(4 * GB + all),
+                demand: Bytes(4 * GIB + all),
             }
         );
         let parts = [
@@ -510,7 +507,7 @@ mod tests {
         Sample {
             at,
             boot,
-            ram: Bytes(24 * GB),
+            ram: Bytes(24 * GIB),
             wired: Bytes(0),
             compressed: Bytes(0),
             swap_used: Bytes(0),
@@ -582,24 +579,24 @@ mod tests {
         let before = NOW - 30 * DAY;
         let samples = [
             taken(NOW - 2 * DAY, before, 1),
-            taken(NOW - 20 * 3600, before, 2),
-            taken(NOW - 3600, young.host.boot_time, 3),
+            taken(NOW - 20 * HOUR, before, 2),
+            taken(NOW - HOUR, young.host.boot_time, 3),
         ];
         let s = series(&snapshot, &young, none, Window::Day, 24);
         let day = shown(&measured(&samples, s.from, s.to, 24));
         assert_eq!(
             day[3],
-            Some((NOW - 20 * 3600, 2)),
+            Some((NOW - 20 * HOUR, 2)),
             "an earlier boot's sample"
         );
-        assert_eq!(day[22], Some((NOW - 3600, 3)));
+        assert_eq!(day[22], Some((NOW - HOUR, 3)));
         assert_eq!(day.iter().flatten().count(), 2, "two days ago is outside");
 
         let s = series(&snapshot, &young, none, Window::Boot, 24);
         let boot = shown(&measured(&samples, s.from, s.to, 24));
         assert_eq!(
             boot.iter().flatten().collect::<Vec<_>>(),
-            [&(NOW - 3600, 3)],
+            [&(NOW - HOUR, 3)],
             "since boot starts at this boot"
         );
     }

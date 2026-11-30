@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Padding};
 
 use crate::held::{self, Held, PARTS, Part, Window};
 use crate::model::{Action, Bytes, ItemId};
-use crate::show::{dur, size};
+use crate::show::dur;
 use crate::tab::Tab;
 
 use super::state::State;
@@ -107,12 +107,12 @@ fn draw_preview(state: &State, theme: Theme, frame: &mut Frame, area: Rect, meas
         c.set_symbol("┃").set_style(theme.line(under));
     }
     if let (Some(&label), Some(x)) = (rows.get(1), mark) {
-        let text = format!("└ RAM {}", size(Bytes(ram)));
+        let text = format!("└ RAM {}", Bytes(ram));
         let room = width.saturating_sub(x);
         let (x, text) = match Span::raw(&text).width() as u16 <= room {
             true => (x, text),
             false => {
-                let text = format!("RAM {} ┘", size(Bytes(ram)));
+                let text = format!("RAM {} ┘", Bytes(ram));
                 (x.saturating_sub(Span::raw(&text).width() as u16 - 1), text)
             }
         };
@@ -145,7 +145,7 @@ fn legend(held: &Held, theme: Theme, width: u16, measured: bool) -> Line<'static
             let (symbol, style) = theme.part(part, false);
             spans.push(Span::styled(symbol, style));
             let text = match sizes {
-                true => format!(" {} {}  ", name(part), size(Bytes(bytes))),
+                true => format!(" {} {}  ", name(part), Bytes(bytes)),
                 false => format!(" {}  ", name(part)),
             };
             spans.push(Span::raw(text));
@@ -180,16 +180,19 @@ fn name(part: Part) -> &'static str {
 fn words(held: &Held, ram: u64, theme: Theme) -> Line<'static> {
     let released = match held.released() {
         0 => "0".to_owned(),
-        bytes => size(Bytes(bytes)),
+        bytes => Bytes(bytes).to_string(),
     };
     Line::from(vec![
         Span::raw("demand "),
-        Span::styled(size(Bytes(held.demand())), theme.heat(Bytes(held.demand()))),
+        Span::styled(
+            Bytes(held.demand()).to_string(),
+            theme.heat(Bytes(held.demand())),
+        ),
         Span::raw("  RAM "),
-        Span::raw(size(Bytes(ram))),
+        Span::raw(Bytes(ram).to_string()),
         Span::raw("  "),
         Span::styled(
-            format!("after cleaning {} (-{released})", size(Bytes(held.after()))),
+            format!("after cleaning {} (-{released})", Bytes(held.after())),
             theme.outcome(held.released() > 0),
         ),
     ])
@@ -322,7 +325,7 @@ fn draw_chart(state: &State, theme: Theme, frame: &mut Frame, area: Rect) -> boo
         }
     }
     let labels = [
-        (plot.height - 1, size(Bytes(top as u64))),
+        (plot.height - 1, Bytes(top as u64).to_string()),
         (0, "0".to_owned()),
         (ram_row, "RAM".to_owned()),
     ];
@@ -360,22 +363,20 @@ fn draw_chart(state: &State, theme: Theme, frame: &mut Frame, area: Rect) -> boo
 #[cfg(test)]
 mod tests {
     use crate::held::Part;
-    use crate::model::Bytes;
     use crate::tab::Tab;
+    use crate::units::{GIB, MB};
 
     use super::{cells, mark, piece_at};
-
-    const G: u64 = 1 << 30;
 
     #[test]
     fn the_bar_draws_each_piece_by_its_share_and_never_hides_a_removal() {
         let sessions = Part::Tab(Tab::Sessions);
         let pieces = [
-            (Part::Leak, false, 2 * G),
-            (sessions, false, 2 * G),
-            (sessions, true, Bytes(1 << 20).0),
+            (Part::Leak, false, 2 * GIB),
+            (sessions, false, 2 * GIB),
+            (sessions, true, MB),
         ];
-        let drawn = cells(&pieces, 8 * G, 8);
+        let drawn = cells(&pieces, 8 * GIB, 8);
         assert_eq!(
             drawn,
             [
@@ -390,10 +391,13 @@ mod tests {
             ],
             "1M is under a cell yet shows where it starts"
         );
-        assert_eq!(mark(8 * G, 8 * G, 8), Some(7), "RAM at the end");
-        assert_eq!(mark(4 * G, 8 * G, 8), Some(4));
-        assert_eq!(mark(G, G, 0), None);
-        assert_eq!(piece_at(&pieces, u128::from(4 * G)), Some((sessions, true)));
-        assert_eq!(piece_at(&pieces, u128::from(5 * G)), None);
+        assert_eq!(mark(8 * GIB, 8 * GIB, 8), Some(7), "RAM at the end");
+        assert_eq!(mark(4 * GIB, 8 * GIB, 8), Some(4));
+        assert_eq!(mark(GIB, GIB, 0), None);
+        assert_eq!(
+            piece_at(&pieces, u128::from(4 * GIB)),
+            Some((sessions, true))
+        );
+        assert_eq!(piece_at(&pieces, u128::from(5 * GIB)), None);
     }
 }

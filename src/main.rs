@@ -2,16 +2,21 @@ mod act;
 mod agents;
 mod cli;
 mod config;
+mod file;
+#[cfg(test)]
+mod fixture;
 mod held;
 mod history;
 mod inventory;
 mod model;
 mod rules;
+mod run;
 mod show;
 mod sys;
 mod tab;
 mod title;
 mod tui;
+mod units;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;

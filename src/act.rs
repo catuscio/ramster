@@ -521,190 +521,111 @@ fn poll(limit: Duration, mut done: impl FnMut() -> bool) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::time::Duration;
 
+    use crate::fixture::{self, ME, key, spec, tree};
     use crate::model::{
-        Action, AppMeta, Bytes, Host, Inventory, Item, ItemId, Kind, OwnProc, Pid, Proc, ProcKey,
-        Protected, Snapshot, StartTime,
+        Action, AppMeta, Bytes, Inventory, Item, ItemId, Kind, Pid, Proc, ProcKey, Protected,
+        Snapshot, StartTime,
     };
-    use crate::{cli, inventory};
+    use crate::run::Run;
 
     use super::{Decision, How, Outcome, Refusal, Request, Verdict, execute, plan, preview};
 
-    const T0: u64 = 1_900_000_000;
-    const UID: u32 = 501;
-    const ME: i32 = 106;
-
-    fn key(pid: i32) -> ProcKey {
-        ProcKey {
-            pid: Pid(pid),
-            start: StartTime(T0 + pid as u64),
-        }
-    }
-
-    fn tree(pid: i32) -> String {
-        ItemId::Tree(key(pid)).to_string()
-    }
-
-    fn proc(pid: i32, ppid: i32, uid: u32, live: bool) -> Proc {
-        Proc {
-            pid: Pid(pid),
-            ppid: Pid(ppid),
-            uid,
-            comm: format!("p{pid}"),
-            path: Some(format!("/home/u/bin/p{pid}").into()),
-            own: live.then(|| OwnProc {
-                start: key(pid).start,
-                tty: None,
-                args: Vec::new(),
-                cwd: None,
-                footprint: Bytes(1),
-                cpu_time_ns: 0,
-                listen_ports: Vec::new(),
-            }),
-        }
-    }
-
-    fn ours(pid: i32, ppid: i32) -> Proc {
-        proc(pid, ppid, UID, true)
-    }
-
-    fn app(pid: i32, ppid: i32, path: &str) -> Proc {
-        Proc {
-            path: Some(path.into()),
-            ..ours(pid, ppid)
-        }
-    }
-
-    /// Process 106 runs this command inside the agent session 103, which an
-    /// orchestrator 400 started. 200 is a server tree with a grandchild, a
-    /// child of another user (with a child of ours below it) and a zombie.
-    /// Apps: Chat with a helper and a widget the system runs, the Dock, the
-    /// widget of a closed Notes, and two bundles named Foo.
+    /// The standard machine, where this process 106 runs inside the agent
+    /// session 103 below the terminal 100. The dev server 200 also has a
+    /// child 203, a grandchild 202 under 201, a child 204 of another user
+    /// (with a child 206 of ours below it) and a zombie 205, and the session
+    /// 300 has a child 302. Apps: Chat with a helper and a widget the system
+    /// runs, the Dock, the widget of a closed Clock, and two bundles named
+    /// Foo.
     fn snapshot() -> Snapshot {
-        let procs = [
-            Proc {
-                path: Some("/sbin/launchd".into()),
-                ..proc(1, 0, 0, false)
-            },
-            ours(400, 1),
-            ours(102, 400),
-            ours(103, 102),
-            ours(105, 103),
-            ours(ME, 105),
-            ours(200, 1),
-            ours(201, 200),
-            ours(203, 200),
-            proc(204, 200, 0, false),
-            proc(205, 200, UID, false),
-            ours(202, 201),
-            ours(206, 204),
-            ours(300, 1),
-            ours(301, 300),
-            ours(500, 1),
-            ours(600, 1),
-            ours(700, 1),
-            app(800, 1, "/Applications/Chat.app/Contents/MacOS/Chat"),
-            app(
-                801,
-                800,
-                "/Applications/Chat.app/Contents/Frameworks/Chat Helper.app/Contents/MacOS/Chat Helper",
-            ),
-            app(
-                802,
-                1,
-                "/Applications/Chat.app/Contents/PlugIns/Widget.appex/Contents/MacOS/Widget",
-            ),
-            app(
-                900,
-                1,
-                "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
-            ),
-            app(
-                930,
-                1,
-                "/Applications/Notes.app/Contents/PlugIns/Widget.appex/Contents/MacOS/Widget",
-            ),
-            app(910, 1, "/Applications/Foo.app/Contents/MacOS/Foo"),
-            app(920, 1, "/home/u/Applications/Foo.app/Contents/MacOS/Foo"),
-        ];
-        Snapshot {
-            taken_at_ms: T0 * 1000,
-            home: "/home/u".into(),
-            me: Pid(ME),
-            procs: procs.into_iter().map(|p| (p.pid, p)).collect(),
-            host: Host {
-                ram: Bytes(1),
-                wired: Bytes(0),
-                compressed: Bytes(0),
-                free: Bytes(0),
-                swap_used: Bytes(0),
-                swap_total: Bytes(0),
-                boot_time: 0,
-                gpu_alloc: None,
-            },
-            zones: Vec::new(),
-        }
+        let mut procs = fixture::procs();
+        procs.extend(
+            [
+                spec(203, 200, "/home/u/bin/watch", &["watch"]),
+                spec(202, 201, "/home/u/bin/watch", &["watch"]),
+                spec(204, 200, "/usr/bin/sudo", &[]).theirs(),
+                spec(206, 204, "/home/u/bin/watch", &["watch"]),
+                spec(205, 200, "/home/u/bin/watch", &[]).zombie(),
+                spec(302, 300, "/usr/local/bin/node", &["node", "mcp.js"]),
+                spec(
+                    502,
+                    1,
+                    "/Applications/Chat.app/Contents/PlugIns/Widget.appex/Contents/MacOS/Widget",
+                    &[],
+                ),
+                spec(
+                    900,
+                    1,
+                    "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+                    &[],
+                ),
+                spec(
+                    930,
+                    1,
+                    "/Applications/Clock.app/Contents/PlugIns/Widget.appex/Contents/MacOS/Widget",
+                    &[],
+                ),
+                spec(910, 1, "/Applications/Foo.app/Contents/MacOS/Foo", &[]),
+                spec(
+                    920,
+                    1,
+                    "/home/u/Applications/Foo.app/Contents/MacOS/Foo",
+                    &[],
+                ),
+            ]
+            .map(Proc::from),
+        );
+        fixture::snapshot(procs)
     }
 
     /// An app item is Chat's processes, whatever its id says.
-    fn item(id: &str, kind: Kind, protected: Option<Protected>) -> Item {
-        let app = (kind == Kind::App).then(|| AppMeta {
-            bundle: "/Applications/Chat.app".into(),
-            main: Some(key(800)),
-        });
+    fn item(id: ItemId, kind: Kind, protected: Option<Protected>) -> Item {
+        let chat = kind == Kind::App;
         Item {
-            id: id.parse().unwrap(),
-            key: None,
-            kind,
-            title: String::new(),
-            footprint: Bytes(0),
-            members: if app.is_some() {
-                vec![key(800), key(801)]
+            protected,
+            members: if chat {
+                vec![key(500), key(501)]
             } else {
                 Vec::new()
             },
-            host: None,
-            tty: None,
-            age_secs: 0,
-            idle_secs: None,
-            cpu_pct: None,
-            ports: Vec::new(),
-            cwd: None,
-            protected,
-            preselected: Action::Keep,
-            agent: None,
-            app,
+            app: chat.then(|| AppMeta {
+                bundle: "/Applications/Chat.app".into(),
+                main: Some(key(500)),
+            }),
+            ..fixture::item(id, kind)
         }
     }
 
+    /// The inventory of `snapshot()` with these items instead of its own.
     fn inventory(items: Vec<Item>) -> Inventory {
         Inventory {
-            taken_at: T0,
-            host: snapshot().host,
-            uptime_secs: 0,
-            leak: None,
-            other_users_procs: 0,
             items,
+            ..fixture::inventory(&snapshot())
         }
     }
 
-    /// The orchestrator 400 is left unmarked on purpose: `plan` must find this
-    /// process in its tree by itself.
+    /// Items picked by hand. The terminal 100, above this process's session,
+    /// is left unmarked on purpose: `plan` must find this process in its
+    /// tree by itself.
     fn machine() -> Inventory {
         inventory(vec![
             item(
-                &tree(103),
+                tree(103),
                 Kind::AgentSession,
                 Some(Protected::CurrentSession),
             ),
-            item(&tree(400), Kind::Other, None),
-            item(&tree(200), Kind::DevServer, None),
-            item(&tree(300), Kind::AgentSession, None),
-            item(&tree(500), Kind::Daemon, Some(Protected::NotOurs)),
-            item("app:Chat", Kind::App, None),
-            item("group:zsh", Kind::System, Some(Protected::NotOurs)),
+            item(tree(100), Kind::Other, None),
+            item(tree(200), Kind::DevServer, None),
+            item(tree(300), Kind::AgentSession, None),
+            item(tree(400), Kind::Daemon, Some(Protected::NotOurs)),
+            item(ItemId::App("Chat".into()), Kind::App, None),
+            item(
+                ItemId::Group("zsh".into()),
+                Kind::System,
+                Some(Protected::NotOurs),
+            ),
         ])
     }
 
@@ -737,10 +658,7 @@ mod tests {
 
     /// `plan` on the inventory `inventory::build` makes of `snapshot()`.
     fn decide_built(requests: &[&str]) -> Vec<Decision> {
-        let snap = snapshot();
-        let inv = inventory::build(&snap, None, &HashMap::new());
-        let requests: Vec<Request> = requests.iter().map(|r| r.parse().unwrap()).collect();
-        plan(&inv, &snap, &requests)
+        decide(&fixture::inventory(&snapshot()), requests)
     }
 
     #[test]
@@ -756,7 +674,7 @@ mod tests {
             decisions,
             [
                 run(How::Signal, &[200, 201, 203, 202, 206]),
-                run(How::Signal, &[300, 301]),
+                run(How::Signal, &[300, 302]),
             ]
         );
     }
@@ -770,24 +688,24 @@ mod tests {
             "app:Dock=restart",
             "app:Dock=keep",
             "app:Chat=kill",
-            "app:Notes=quit",
+            "app:Clock=quit",
         ]);
         assert_eq!(
             decisions,
             [
-                run(quit(800, None), &[800, 801]),
-                run(quit(800, Some("/Applications/Chat.app")), &[800, 801]),
+                run(quit(500, None), &[500, 501]),
+                run(quit(500, Some("/Applications/Chat.app")), &[500, 501]),
                 refused(Refusal::NotOurs),
                 refused(Refusal::NotOurs),
                 kept(),
                 refused(Refusal::NotAllowed),
                 refused(Refusal::Unsupported),
             ],
-            "the widget 802 outlives Chat, so quitting does not wait on it"
+            "the widget 502 outlives Chat, so quitting does not wait on it"
         );
     }
 
-    /// Chat's main process 800 started in 2030 by this fixture's clock, so
+    /// Chat's main process 500 started in 2033 by the fixture's clock, so
     /// it names no running process and the request to quit never goes out:
     /// no app is asked, opened or signalled. That such a run also skips the
     /// wait shows only on a live app, whose processes are still running.
@@ -797,8 +715,8 @@ mod tests {
         assert_eq!(
             decisions[..2],
             [
-                run(quit(800, None), &[800, 801]),
-                run(quit(800, Some("/Applications/Chat.app")), &[800, 801]),
+                run(quit(500, None), &[500, 501]),
+                run(quit(500, Some("/Applications/Chat.app")), &[500, 501]),
             ]
         );
         let outcomes = execute(&decisions, Duration::from_secs(5), false);
@@ -806,8 +724,14 @@ mod tests {
             reason: Refusal::NotSent,
         };
         assert_eq!(outcomes, [not_sent.clone(), not_sent, Outcome::Kept]);
+        let run = Run {
+            before: snapshot(),
+            decisions,
+            outcomes,
+            after: None,
+        };
         assert_eq!(
-            cli::ended(&snapshot(), &decisions, &outcomes),
+            run.ended(),
             (0, Bytes(0)),
             "a request that did not go out ended nothing"
         );
@@ -833,16 +757,16 @@ mod tests {
     #[test]
     fn refuses_ids_that_name_nothing_now() {
         let reused = ItemId::Tree(ProcKey {
-            pid: Pid(200),
-            start: StartTime(T0 + 1),
+            start: StartTime(1),
+            ..key(200)
         });
         let decisions = decide(
             &machine(),
             &[
                 &format!("{reused}=kill"),
-                &format!("{}=kill", ItemId::Tree(key(999))),
-                &format!("{}=kill", ItemId::Tree(key(205))),
-                &format!("{}=kill", ItemId::Tree(key(204))),
+                &format!("{}=kill", tree(999)),
+                &format!("{}=kill", tree(205)),
+                &format!("{}=kill", tree(204)),
                 "app:Gone=keep",
                 "group:gone=kill",
             ],
@@ -925,7 +849,7 @@ mod tests {
             &[
                 &format!("{}=close", tree(103)),
                 &format!("{}=keep", tree(103)),
-                &format!("{}=kill", tree(500)),
+                &format!("{}=kill", tree(400)),
                 "group:zsh=keep",
             ],
         );
@@ -942,7 +866,7 @@ mod tests {
 
     #[test]
     fn refuses_a_tree_holding_this_process_even_when_unmarked() {
-        let decisions = decide(&machine(), &[&format!("{}=kill", tree(400))]);
+        let decisions = decide(&machine(), &[&format!("{}=kill", tree(100))]);
         assert_eq!(decisions, [refused(Refusal::CurrentSession)]);
     }
 
@@ -955,7 +879,7 @@ mod tests {
     #[test]
     fn every_kind_and_action_follows_the_action_table() {
         for kind in Kind::ALL {
-            let inv = inventory(vec![item(&tree(200), kind, None)]);
+            let inv = inventory(vec![item(tree(200), kind, None)]);
             for action in Action::ALL {
                 let decision = decide(&inv, &[&format!("{}={action}", tree(200))]).remove(0);
                 assert_eq!(

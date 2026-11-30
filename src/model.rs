@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::iter::Sum;
+use std::ops::Add;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::units::{GIB, MB};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
@@ -22,6 +26,47 @@ pub struct ProcKey {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Bytes(pub u64);
+
+impl Bytes {
+    pub fn gib(self) -> f64 {
+        self.0 as f64 / GIB as f64
+    }
+
+    pub fn mb(self) -> f64 {
+        self.0 as f64 / MB as f64
+    }
+
+    pub const fn saturating_sub(self, other: Bytes) -> Bytes {
+        Bytes(self.0.saturating_sub(other.0))
+    }
+}
+
+impl Add for Bytes {
+    type Output = Bytes;
+
+    fn add(self, other: Bytes) -> Bytes {
+        Bytes(self.0 + other.0)
+    }
+}
+
+impl Sum for Bytes {
+    fn sum<I: Iterator<Item = Bytes>>(sizes: I) -> Bytes {
+        Bytes(sizes.map(|b| b.0).sum())
+    }
+}
+
+/// `1.5G` from a GiB up, `350M` below: the size the CLI and the TUI print.
+/// A width pads it.
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = if self.0 >= GIB {
+            format!("{:.1}G", self.gib())
+        } else {
+            format!("{:.0}M", self.mb())
+        };
+        f.pad(&text)
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Proc {
@@ -90,48 +135,23 @@ mod procs_by_pid {
 
     #[cfg(test)]
     mod tests {
-        use crate::model::{Bytes, Host, Pid, Proc, Snapshot};
+        use crate::fixture::{ME, procs, snapshot};
+        use crate::units::GIB;
 
         #[test]
         fn procs_are_a_pid_sorted_array() {
-            let proc = |pid| Proc {
-                pid: Pid(pid),
-                ppid: Pid(1),
-                uid: 501,
-                comm: "x".into(),
-                path: None,
-                own: None,
-            };
-            let snap = Snapshot {
-                taken_at_ms: 7,
-                home: "/home/u".into(),
-                me: Pid(42),
-                procs: [proc(300), proc(2), proc(41)]
-                    .into_iter()
-                    .map(|p| (p.pid, p))
-                    .collect(),
-                host: Host {
-                    ram: Bytes(1),
-                    wired: Bytes(0),
-                    compressed: Bytes(0),
-                    free: Bytes(0),
-                    swap_used: Bytes(0),
-                    swap_total: Bytes(0),
-                    boot_time: 0,
-                    gpu_alloc: None,
-                },
-                zones: Vec::new(),
-            };
-            let json = serde_json::to_value(&snap).unwrap();
+            let json = serde_json::to_value(snapshot(procs())).unwrap();
             let pids: Vec<i64> = json["procs"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|p| p["pid"].as_i64().unwrap())
                 .collect();
-            assert_eq!(pids, [2, 41, 300]);
-            assert_eq!(json["me"], 42);
-            assert_eq!(json["host"]["ram"], 1);
+            let mut sorted: Vec<i64> = procs().iter().map(|p| p.pid.0.into()).collect();
+            sorted.sort();
+            assert_eq!(pids, sorted);
+            assert_eq!(json["me"], ME);
+            assert_eq!(json["host"]["ram"], 24 * GIB);
         }
     }
 }
@@ -462,6 +482,11 @@ pub struct Item {
     pub preselected: Action,
     pub agent: Option<AgentMeta>,
     pub app: Option<AppMeta>,
+}
+
+/// The summed footprint of `items`.
+pub fn total<'a>(items: impl IntoIterator<Item = &'a Item>) -> Bytes {
+    items.into_iter().map(|i| i.footprint).sum()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

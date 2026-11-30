@@ -1,29 +1,54 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::Deserialize;
 
-use crate::inventory;
-use crate::model::{AgentMeta, AgentStatus, OwnProc, Pid, Snapshot};
+use crate::inventory::Tree;
+use crate::model::{AgentMeta, AgentStatus, OwnProc, Pid};
 
 const TAIL_BYTES: u64 = 4_000_000;
 const SAME_START_MS: i64 = 300_000;
 
-/// What Claude Code records about each running Claude process: its entry in
-/// the session registry, then the tail of the session's transcript. Both
-/// files are internal formats, so a missing or unreadable one leaves its
-/// fields `None`.
-pub fn read(snap: &Snapshot) -> HashMap<Pid, AgentMeta> {
-    let claude = snap.home.join(".claude");
-    let projects = project_dirs(&claude.join("projects"));
-    snap.procs
-        .values()
-        .filter(|p| inventory::is_claude(p, &snap.home))
+/// What `read` keeps from one call to the next: each transcript's parsed
+/// tail while the file keeps its length and modification time, and the
+/// project folder each session's transcript was found in. It holds only
+/// what the last call used.
+#[derive(Default)]
+pub struct Transcripts {
+    tails: HashMap<PathBuf, Tail>,
+    folders: HashMap<String, PathBuf>,
+}
+
+/// What a transcript's tail says, read when the file had `len` bytes and
+/// was last modified at `modified`.
+struct Tail {
+    len: u64,
+    modified: SystemTime,
+    title: Option<String>,
+    last_message_at: Option<u64>,
+}
+
+/// What Claude Code records about each running Claude process `tree`
+/// holds: its entry in the session registry, then the tail of the
+/// session's transcript, read again only when the file changed since
+/// `transcripts` last saw it. Both files are internal formats, so a missing
+/// or unreadable one leaves its fields `None`.
+pub fn read(tree: &Tree, transcripts: &mut Transcripts) -> HashMap<Pid, AgentMeta> {
+    let claude = tree.snapshot().home.join(".claude");
+    let mut look = Look {
+        projects: claude.join("projects"),
+        dirs: None,
+        was: std::mem::take(transcripts),
+        now: transcripts,
+    };
+    tree.claude()
         .filter_map(|p| {
             let own = p.own.as_ref()?;
-            Some((p.pid, session_meta(p.pid, own, &claude, &projects)))
+            Some((p.pid, look.session_meta(p.pid, own, &claude)))
         })
         .collect()
 }
@@ -37,63 +62,121 @@ struct Registry {
     status_updated_at: Option<u64>,
 }
 
+/// A transcript line, borrowing what is only compared or parsed.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Entry {
+struct Entry<'a> {
     #[serde(rename = "type")]
-    kind: Option<String>,
+    kind: Option<&'a str>,
     ai_title: Option<String>,
     custom_title: Option<String>,
     last_prompt: Option<String>,
-    timestamp: Option<String>,
+    timestamp: Option<&'a str>,
 }
 
-fn session_meta(pid: Pid, own: &OwnProc, claude: &Path, projects: &[PathBuf]) -> AgentMeta {
-    let mut meta = AgentMeta::default();
-    let registry = fs::read(claude.join("sessions").join(format!("{}.json", pid.0)))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Registry>(&bytes).ok())
-        .filter(|r| (r.started_at.unwrap_or(0) - own.start.0 as i64 * 1000).abs() < SAME_START_MS);
-    if let Some(r) = registry {
-        meta.session_id = r.session_id;
-        meta.status = r.status.map(AgentStatus::from);
-        meta.status_since = r.status_updated_at.filter(|&t| t != 0).map(|t| t / 1000);
-    }
-    if meta.session_id.as_deref().is_none_or(str::is_empty) {
-        meta.session_id = session_from_args(&own.args.join(" "));
+/// One `read`: `was` is what the last one kept, and `now` gets what this
+/// one uses. The project folders are listed once, and only when a session's
+/// folder is not known yet.
+struct Look<'a> {
+    projects: PathBuf,
+    dirs: Option<Vec<PathBuf>>,
+    was: Transcripts,
+    now: &'a mut Transcripts,
+}
+
+impl Look<'_> {
+    fn session_meta(&mut self, pid: Pid, own: &OwnProc, claude: &Path) -> AgentMeta {
+        let mut meta = AgentMeta::default();
+        let registry = fs::read(claude.join("sessions").join(format!("{}.json", pid.0)))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Registry>(&bytes).ok())
+            .filter(|r| {
+                (r.started_at.unwrap_or(0) - own.start.0 as i64 * 1000).abs() < SAME_START_MS
+            });
+        if let Some(r) = registry {
+            meta.session_id = r.session_id;
+            meta.status = r.status.map(AgentStatus::from);
+            meta.status_since = r.status_updated_at.filter(|&t| t != 0).map(|t| t / 1000);
+        }
+        if meta.session_id.as_deref().is_none_or(str::is_empty) {
+            meta.session_id = session_from_args(&own.args.join(" "));
+        }
+        let tail = meta
+            .session_id
+            .as_deref()
+            .filter(|sid| !sid.contains('/'))
+            .and_then(|sid| self.tail(sid));
+        if let Some(tail) = tail {
+            meta.title = tail.title.clone();
+            meta.last_message_at = tail.last_message_at;
+        }
+        meta
     }
 
-    let Some(tail) = meta
-        .session_id
-        .as_deref()
-        .filter(|sid| !sid.contains('/'))
-        .and_then(|sid| newest(projects, &format!("{sid}.jsonl")))
-        .and_then(|path| read_tail(&path))
-    else {
-        return meta;
+    /// The tail of session `sid`'s transcript: the newest `<sid>.jsonl` in
+    /// any project folder, looked for in the folder it was found in before
+    /// while it is still there.
+    fn tail(&mut self, sid: &str) -> Option<&Tail> {
+        let name = format!("{sid}.jsonl");
+        let known = self.was.folders.get(sid).and_then(|dir| {
+            let path = dir.join(&name);
+            Some((stamp(&path)?, path))
+        });
+        let ((len, modified), path) = match known {
+            Some(found) => found,
+            None => {
+                let projects = &self.projects;
+                let dirs = self.dirs.get_or_insert_with(|| project_dirs(projects));
+                newest(dirs, &name)?
+            }
+        };
+        let dir = path.parent()?.to_owned();
+        self.now.folders.insert(sid.to_owned(), dir);
+        let kept = self.now.tails.remove(&path);
+        let tail = match kept.or_else(|| self.was.tails.remove(&path)) {
+            Some(tail) if (tail.len, tail.modified) == (len, modified) => tail,
+            _ => {
+                let bytes = read_tail(&path)?;
+                parse_tail(&bytes, len, modified)
+            }
+        };
+        Some(self.now.tails.entry(path).insert_entry(tail).into_mut())
+    }
+}
+
+/// A transcript's titles and last message time, from its tail. Bytes that
+/// are not UTF-8 read as U+FFFD, which takes a copy of the tail.
+fn parse_tail(bytes: &[u8], len: u64, modified: SystemTime) -> Tail {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(bytes),
     };
-    let (mut custom, mut ai, mut prompt) = (None, None, None);
-    for line in tail.split('\n') {
+    let (mut custom, mut ai, mut prompt, mut last_message_at) = (None, None, None, None);
+    for line in text.split('\n') {
         let Ok(entry) = serde_json::from_str::<Entry>(line) else {
             continue;
         };
-        match entry.kind.as_deref() {
+        match entry.kind {
             Some("ai-title") => ai = entry.ai_title,
             Some("custom-title") => custom = entry.custom_title,
             Some("last-prompt") => prompt = entry.last_prompt,
             Some("user" | "assistant") => {
-                if let Some(t) = entry.timestamp.as_deref().and_then(epoch_secs) {
-                    meta.last_message_at = Some(t);
+                if let Some(t) = entry.timestamp.and_then(epoch_secs) {
+                    last_message_at = Some(t);
                 }
             }
             _ => {}
         }
     }
-    meta.title = [custom, ai, prompt]
-        .into_iter()
-        .flatten()
-        .find(|t| !t.is_empty());
-    meta
+    Tail {
+        len,
+        modified,
+        title: [custom, ai, prompt]
+            .into_iter()
+            .flatten()
+            .find(|t| !t.is_empty()),
+        last_message_at,
+    }
 }
 
 /// The id after the first `--session-id` or `--resume` on the command line,
@@ -121,25 +204,41 @@ fn project_dirs(projects: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn newest(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+/// The length and modification time of the file at `path`.
+fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// The most recently modified `name` among `dirs`, with its stamp.
+fn newest(dirs: &[PathBuf], name: &str) -> Option<((u64, SystemTime), PathBuf)> {
     dirs.iter()
         .filter_map(|dir| {
             let path = dir.join(name);
-            let modified = fs::metadata(&path).ok()?.modified().ok()?;
-            Some((modified, path))
+            Some((stamp(&path)?, path))
         })
-        .max_by_key(|(modified, _)| *modified)
-        .map(|(_, path)| path)
+        .max_by_key(|((_, modified), _)| *modified)
 }
 
-fn read_tail(path: &Path) -> Option<String> {
+/// The last `TAIL_BYTES` of the file at `path`, without the rest of a
+/// character the cut split: its first line is cut short either way.
+fn read_tail(path: &Path) -> Option<Vec<u8>> {
     let mut file = File::open(path).ok()?;
     let len = file.seek(SeekFrom::End(0)).ok()?;
-    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
-        .ok()?;
+    let start = len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
+    if start > 0 {
+        let mut first = [0];
+        while file.read(&mut first).ok()? == 1 {
+            if first[0] & 0xC0 != 0x80 {
+                bytes.push(first[0]);
+                break;
+            }
+        }
+    }
     file.read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(bytes)
 }
 
 /// `YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM]` as epoch seconds.
@@ -184,35 +283,19 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
 
-    use crate::model::{
-        AgentMeta, AgentStatus, Bytes, Host, OwnProc, Pid, Proc, Snapshot, StartTime,
-    };
+    use crate::fixture::{snapshot, spec, start};
+    use crate::model::{AgentMeta, AgentStatus, Pid, Proc, Snapshot};
 
-    use super::read;
+    use crate::inventory::Tree;
 
-    const START: u64 = 1_767_000_000;
+    use super::{Transcripts, read};
 
-    fn proc(pid: i32, args: &[&str], start: u64) -> Proc {
-        Proc {
-            pid: Pid(pid),
-            ppid: Pid(1),
-            uid: 501,
-            comm: "claude.exe".into(),
-            path: None,
-            own: Some(OwnProc {
-                start: StartTime(start),
-                tty: None,
-                args: args.iter().map(|a| a.to_string()).collect(),
-                cwd: None,
-                footprint: Bytes(0),
-                cpu_time_ns: 0,
-                listen_ports: Vec::new(),
-            }),
-        }
+    /// A Claude process `pid` whose binary has no path, so its arguments name it.
+    fn claude_proc(pid: i32, args: &'static [&'static str]) -> Proc {
+        spec(pid, 1, "claude.exe", args).no_path().into()
     }
 
     fn write(path: PathBuf, text: &str) {
@@ -228,7 +311,7 @@ mod tests {
             claude.join("sessions/10.json"),
             &format!(
                 r#"{{"sessionId":"s-ten","startedAt":{},"status":"idle","statusUpdatedAt":1767320000999}}"#,
-                START * 1000 + 120_000
+                start(10).0 * 1000 + 120_000
             ),
         );
         let older = claude.join("projects/old/s-ten.jsonl");
@@ -261,7 +344,7 @@ mod tests {
             claude.join("sessions/20.json"),
             &format!(
                 r#"{{"sessionId":"stale","startedAt":{},"status":"busy"}}"#,
-                (START - 3600) * 1000
+                (start(20).0 - 3600) * 1000
             ),
         );
         write(
@@ -271,35 +354,19 @@ mod tests {
         );
         write(claude.join("sessions/30.json"), "{not json");
 
-        let mut snap = Snapshot {
-            taken_at_ms: 0,
+        let snap = Snapshot {
             home: home.clone(),
-            me: Pid(99),
-            procs: HashMap::new(),
-            host: Host {
-                ram: Bytes(0),
-                wired: Bytes(0),
-                compressed: Bytes(0),
-                free: Bytes(0),
-                swap_used: Bytes(0),
-                swap_total: Bytes(0),
-                boot_time: 0,
-                gpu_alloc: None,
-            },
-            zones: Vec::new(),
+            ..snapshot(vec![
+                claude_proc(10, &["claude", "--resume", "s-ignored"]),
+                claude_proc(20, &["claude", "--resume=s-twenty", "--verbose"]),
+                claude_proc(30, &["claude"]),
+                spec(40, 1, "/usr/bin/vim", &["/usr/bin/vim"])
+                    .no_path()
+                    .into(),
+            ])
         };
-        let mut not_claude = proc(40, &["/usr/bin/vim"], START);
-        not_claude.comm = "vim".into();
-        for p in [
-            proc(10, &["claude", "--resume", "s-ignored"], START),
-            proc(20, &["claude", "--resume=s-twenty", "--verbose"], START),
-            proc(30, &["claude"], START),
-            not_claude,
-        ] {
-            snap.procs.insert(p.pid, p);
-        }
 
-        let meta = read(&snap);
+        let meta = read(&Tree::new(&snap), &mut Transcripts::default());
         fs::remove_dir_all(&home).unwrap();
 
         assert_eq!(
@@ -322,6 +389,61 @@ mod tests {
         );
         assert_eq!(meta[&Pid(30)], AgentMeta::default());
         assert!(!meta.contains_key(&Pid(40)));
+    }
+
+    #[test]
+    fn a_transcript_is_read_again_once_it_changes_or_moves() {
+        let home = std::env::temp_dir().join(format!("ramster-tails-{}", std::process::id()));
+        let claude = home.join(".claude");
+        write(
+            claude.join("sessions/10.json"),
+            &format!(
+                r#"{{"sessionId":"s-ten","startedAt":{}}}"#,
+                start(10).0 * 1000
+            ),
+        );
+        let first = claude.join("projects/a/s-ten.jsonl");
+        let titled = |title: &str| format!(r#"{{"type":"custom-title","customTitle":"{title}"}}"#);
+        write(first.clone(), &titled("First"));
+        let snap = Snapshot {
+            home: home.clone(),
+            ..snapshot(vec![claude_proc(10, &["claude"])])
+        };
+        let mut transcripts = Transcripts::default();
+        let mut title = || {
+            let meta = read(&Tree::new(&snap), &mut transcripts);
+            meta[&Pid(10)].title.clone()
+        };
+
+        let seen = [title()];
+        let modified = fs::metadata(&first).unwrap().modified().unwrap();
+        write(first.clone(), &titled("Sneak"));
+        fs::File::options()
+            .write(true)
+            .open(&first)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let unchanged = title();
+        write(first.clone(), &titled("Second"));
+        let grown = title();
+        fs::remove_file(&first).unwrap();
+        write(claude.join("projects/b/s-ten.jsonl"), &titled("Moved"));
+        let moved = title();
+        fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(seen, [Some("First".into())]);
+        assert_eq!(
+            unchanged,
+            Some("First".into()),
+            "same length and time: not read again"
+        );
+        assert_eq!(grown, Some("Second".into()));
+        assert_eq!(
+            moved,
+            Some("Moved".into()),
+            "looked for in every folder again"
+        );
     }
 
     #[test]

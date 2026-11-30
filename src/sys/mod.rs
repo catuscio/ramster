@@ -6,6 +6,7 @@ mod apps;
 mod gpu;
 mod host;
 mod kill;
+mod owned;
 mod procs;
 mod zones;
 

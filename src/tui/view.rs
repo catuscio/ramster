@@ -3,15 +3,14 @@ use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::text::{Line as Text, Span};
 use ratatui::widgets::{Clear, Widget};
 
-use crate::model::{Action, Bytes, Host, Item, Kind, Protected};
+use crate::model::{Action, Bytes, Host, Item, Kind, Protected, total};
 use crate::rules::Pin;
-use crate::show::{self, gib, size};
+use crate::show;
 use crate::tab::Tab;
-use crate::title::title;
 
 use super::columns::{self, Cell, Placed, Row, clip, place, slot};
 use super::panel::{self, hint, rounded};
-use super::state::{By, CHROME, Line, Mode, SMALL, State, offered, split, total};
+use super::state::{By, CHROME, Line, Mode, SMALL, State, offered, split};
 use super::theme::{Ram, Theme};
 
 /// Below this width the columns no longer fit.
@@ -74,27 +73,29 @@ fn put(frame: &mut Frame, widget: impl Widget, rect: Rect, within: Rect) {
 /// and free when there is room for one, and the numbers, the leak's only
 /// when there is one.
 fn header(state: &State, theme: Theme, width: u16) -> Text<'static> {
-    let host = &state.inventory.host;
-    let used = Bytes(host.ram.0.saturating_sub(host.free.0));
+    let header = show::header(&state.inventory);
     let mut tail = vec![
         Span::raw(" "),
-        Span::styled(format!("{:.1}", gib(used.0)), theme.heat(used)),
-        Span::raw(format!("/{:.0}GB  wired ", gib(host.ram.0))),
-        Span::styled(format!("{:.1}", gib(host.wired.0)), theme.heat(host.wired)),
+        Span::styled(format!("{:.1}", header.used.gib()), theme.heat(header.used)),
+        Span::raw(format!("/{:.0}GB  wired ", header.ram.gib())),
+        Span::styled(
+            format!("{:.1}", header.wired.gib()),
+            theme.heat(header.wired),
+        ),
     ];
-    if let Some(leak) = &state.inventory.leak {
+    if let Some(leak) = header.leak {
         tail.push(Span::raw("  leak "));
         tail.push(Span::styled(
-            format!("{:.1}GB", gib(leak.bytes.0)),
+            format!("{:.1}GB", leak.bytes.gib()),
             theme.heat(leak.bytes),
         ));
-        let per_day = leak.bytes_per_day.0 as f64 / (1u64 << 20) as f64;
+        let per_day = leak.bytes_per_day.mb();
         tail.push(Span::styled(format!(" (+{per_day:.0}MB/day)"), theme.dim()));
     }
     tail.push(Span::raw("  swap "));
     tail.push(Span::styled(
-        size(host.swap_used),
-        theme.heat(host.swap_used),
+        header.swap.to_string(),
+        theme.heat(header.swap),
     ));
 
     let letters = WORDMARK.chars().count();
@@ -108,7 +109,7 @@ fn header(state: &State, theme: Theme, width: u16) -> Text<'static> {
     let room = width.saturating_sub(used_width(&spans) + used_width(&tail) + 1);
     if room >= RAM_BAR.0 {
         spans.push(Span::raw(" "));
-        spans.extend(ram_bar(host, room.min(RAM_BAR.1), theme));
+        spans.extend(ram_bar(&state.inventory.host, room.min(RAM_BAR.1), theme));
     }
     spans.extend(tail);
     Text::from(spans)
@@ -163,10 +164,10 @@ fn tab_bar(state: &State, theme: Theme) -> Text<'static> {
             spans.push(Span::styled("│", theme.dim()));
         }
         let mut label = match current {
-            true => vec![Span::raw(format!(" {} {} ", tab.name(), size(held)))],
+            true => vec![Span::raw(format!(" {} {} ", tab.name(), held))],
             false => vec![
                 Span::raw(format!(" {} ", tab.name())),
-                Span::styled(size(held), theme.heat(held)),
+                Span::styled(held.to_string(), theme.heat(held)),
                 Span::raw(" "),
             ],
         };
@@ -223,7 +224,7 @@ fn rows(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
                 put(frame, name, full.inner(Margin::new(1, 0)), area);
                 if let Some(memory) = find(&place(Tab::of(*kind), full), Cell::Memory) {
                     let style = theme.heat(*total).patch(theme.bold());
-                    let total = Text::styled(size(*total), style).right_aligned();
+                    let total = Text::styled(total.to_string(), style).right_aligned();
                     put(frame, total, memory.rect(full.y), area);
                 }
             }
@@ -236,7 +237,7 @@ fn rows(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
             }
             Line::More { count, total } => {
                 let placed = place(state.tab, full);
-                let text = format!("... {count} more under {} (a shows all)", size(SMALL));
+                let text = format!("... {count} more under {} (a shows all)", SMALL);
                 let memory = find(&placed, Cell::Memory);
                 if let (Some(title), Some(memory)) = (find(&placed, Cell::Title), memory) {
                     let across = Rect {
@@ -246,7 +247,7 @@ fn rows(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
                     put(frame, Text::styled(text, theme.dim()), across, area);
                 }
                 if let Some(memory) = memory {
-                    let total = Text::styled(size(*total), theme.dim()).right_aligned();
+                    let total = Text::styled(total.to_string(), theme.dim()).right_aligned();
                     put(frame, total, memory.rect(full.y), area);
                 }
             }
@@ -307,7 +308,7 @@ fn row(state: &State, theme: Theme, frame: &mut Frame, area: Rect, item: &Item, 
 /// `plan` says it would signal, then the total. Lines that do not fit are
 /// left out, with a `... N more` line.
 fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
-    let pending = state.pending();
+    let pending = &state.pending;
     let width = area.width.saturating_sub(4).min(POPUP_WIDTH);
     let height = (pending.len() as u16).saturating_add(4).min(area.height);
     let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
@@ -355,13 +356,13 @@ fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
         };
         let room = usize::from(title_x.width).saturating_sub(note.len());
         let title = Text::from(vec![
-            Span::raw(clip(&title(p.item, &state.snapshot), room)),
+            Span::raw(clip(&p.title, room)),
             Span::styled(note, theme.alert()),
         ]);
         put(frame, title, at(title_x, y), inner);
         put(frame, Text::raw(detail), at(detail_x, y), inner);
         if let Ok((_, bytes)) = p.result {
-            let size = Text::styled(size(bytes), theme.heat(bytes)).right_aligned();
+            let size = Text::styled(bytes.to_string(), theme.heat(bytes)).right_aligned();
             put(frame, size, at(size_x, y), inner);
         }
     }
@@ -379,12 +380,10 @@ fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let (procs, bytes) = pending
         .iter()
         .filter_map(|p| p.result.as_ref().ok())
-        .fold((0, 0), |(n, b), (count, bytes)| (n + count, b + bytes.0));
-    let total = format!(
-        " Releases about {} from {}",
-        size(Bytes(bytes)),
-        show::processes(procs)
-    );
+        .fold((0, Bytes(0)), |(n, b), &(count, bytes)| {
+            (n + count, b + bytes)
+        });
+    let total = format!(" Releases about {bytes} from {}", show::processes(procs));
     let line = Rect {
         y: y + 1,
         height: 1,
@@ -396,8 +395,8 @@ fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
 fn status_line(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let chosen = state.chosen();
     if !chosen.is_empty() {
-        let bytes = chosen.iter().map(|(item, _)| item.footprint.0).sum();
-        let text = format!("{} selected, {} ", chosen.len(), size(Bytes(bytes)));
+        let bytes = total(chosen.iter().map(|&(item, _)| item));
+        let text = format!("{} selected, {bytes} ", chosen.len());
         frame.render_widget(Text::styled(text, theme.bold()).right_aligned(), area);
     }
     if let Some(notice) = &state.notice {
@@ -478,9 +477,11 @@ mod tests {
     use crate::rules::Pin;
     use crate::tab::Tab;
 
-    use super::super::fixture::{
-        DAY, NOW, chars, key, listing, procs, rules, server_key, size, state, tall, tree,
-    };
+    use crate::units::{DAY, GIB};
+
+    use crate::fixture::{NOW, listing, procs, server_key, tree};
+
+    use super::super::fixture::{chars, key, rules, size, state, tall};
     use super::super::panel::CHART_TITLE;
     use super::super::state::{CHROME, Event, Mode, State, update};
     use super::super::theme::{Colors, Theme};
@@ -1162,21 +1163,20 @@ mod tests {
 
     #[test]
     fn the_chart_dots_the_samples_in_its_window_and_the_legend_names_them_only_then() {
-        const G: u64 = 1 << 30;
         let two_days_ago = Sample {
             at: NOW - 2 * DAY,
             boot: NOW - 10 * DAY,
-            ram: Bytes(24 * G),
-            wired: Bytes(9 * G),
+            ram: Bytes(24 * GIB),
+            wired: Bytes(9 * GIB),
             compressed: Bytes(0),
             swap_used: Bytes(0),
-            leak: Bytes(3 * G),
-            other_kernel: Bytes(6 * G),
-            sessions: Bytes(4 * G),
-            dev: Bytes(G),
-            apps: Bytes(15 * G),
-            system: Bytes(G),
-            demand: Bytes(30 * G),
+            leak: Bytes(3 * GIB),
+            other_kernel: Bytes(6 * GIB),
+            sessions: Bytes(4 * GIB),
+            dev: Bytes(GIB),
+            apps: Bytes(15 * GIB),
+            system: Bytes(GIB),
+            demand: Bytes(30 * GIB),
         };
         let just_now = Sample {
             at: NOW - 30,

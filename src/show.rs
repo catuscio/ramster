@@ -1,29 +1,29 @@
 //! Text that both the CLI and the TUI print.
 
-use std::fmt::Write as _;
-
 use crate::act::Outcome;
-use crate::model::{Action, AgentStatus, Bytes, Inventory, Item, ItemId, Kind, Pid};
+use crate::model::{Action, AgentStatus, Bytes, Inventory, Item, ItemId, Kind, Leak, Pid};
+use crate::units::{DAY, HOUR, MINUTE};
 
-/// `RAM 23.0/24GB  wired 16.6  leak 12.1GB (+235MB/day)`, the leak part only
-/// when there is one.
-pub fn header(inv: &Inventory) -> String {
+/// What both headers say about memory: RAM used of all of it, wired, the
+/// kernel leak with how much it grows a day when there is one, and swap
+/// used. Each front end lays these out and styles them its own way.
+pub struct Header<'a> {
+    pub used: Bytes,
+    pub ram: Bytes,
+    pub wired: Bytes,
+    pub leak: Option<&'a Leak>,
+    pub swap: Bytes,
+}
+
+pub fn header(inv: &Inventory) -> Header<'_> {
     let host = &inv.host;
-    let mut out = format!(
-        "RAM {:.1}/{:.0}GB  wired {:.1}",
-        gib(host.ram.0.saturating_sub(host.free.0)),
-        gib(host.ram.0),
-        gib(host.wired.0),
-    );
-    if let Some(leak) = &inv.leak {
-        let _ = write!(
-            out,
-            "  leak {:.1}GB (+{:.0}MB/day)",
-            gib(leak.bytes.0),
-            leak.bytes_per_day.0 as f64 / (1u64 << 20) as f64,
-        );
+    Header {
+        used: host.ram.saturating_sub(host.free),
+        ram: host.ram,
+        wired: host.wired,
+        leak: inv.leak.as_ref(),
+        swap: host.swap_used,
     }
-    out
 }
 
 pub fn section(kind: Kind) -> &'static str {
@@ -112,25 +112,13 @@ pub fn processes(count: usize) -> String {
     }
 }
 
-pub fn gib(bytes: u64) -> f64 {
-    bytes as f64 / (1u64 << 30) as f64
-}
-
-pub fn size(bytes: Bytes) -> String {
-    if bytes.0 >= 1 << 30 {
-        format!("{:.1}G", gib(bytes.0))
-    } else {
-        format!("{:.0}M", bytes.0 as f64 / (1u64 << 20) as f64)
-    }
-}
-
 /// A duration in its largest whole unit: `<1m`, `5m`, `3h`, `2d`.
 pub fn dur(secs: u64) -> String {
     match secs {
-        0..60 => "<1m".to_owned(),
-        60..3600 => format!("{}m", secs / 60),
-        3600..86_400 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86_400),
+        0..MINUTE => "<1m".to_owned(),
+        MINUTE..HOUR => format!("{}m", secs / MINUTE),
+        HOUR..DAY => format!("{}h", secs / HOUR),
+        _ => format!("{}d", secs / DAY),
     }
 }
 

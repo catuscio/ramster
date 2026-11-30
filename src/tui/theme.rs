@@ -10,6 +10,7 @@ use crate::held::Part;
 use crate::model::{Action, Bytes};
 use crate::tab::Tab;
 use crate::title::Role;
+use crate::units::{DAY, GIB, HOUR, MB};
 
 /// How many colors the terminal shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,10 +61,8 @@ impl Hue {
 }
 
 /// Where memory sizes turn from gold to deep orange to red.
-const HEAT: [(Bytes, Hue); 2] = [(Bytes(512 << 20), Hue::Gold), (Bytes(2 << 30), Hue::Deep)];
+const HEAT: [(Bytes, Hue); 2] = [(Bytes(512 * MB), Hue::Gold), (Bytes(2 * GIB), Hue::Deep)];
 /// Where ages and idle times turn gold, then deep orange, then bold.
-const HOUR: u64 = 3600;
-const DAY: u64 = 24 * HOUR;
 const WEEK: u64 = 7 * DAY;
 
 /// A part of physical memory in the header's RAM bar.

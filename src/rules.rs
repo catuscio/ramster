@@ -5,10 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::act;
 use crate::model::{Action, Item, ItemKey, Kind};
-
-const HOUR: u64 = 3600;
-const DAY: u64 = 86_400;
-const GIB: f64 = (1u64 << 30) as f64;
+use crate::units::{DAY, GIB, HOUR};
 
 /// The list a key is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +107,7 @@ fn wanted(item: &Item, rules: &Rules) -> &'static [Action] {
             .is_some_and(|idle| idle >= u64::from(rules.agent_idle_days) * DAY),
         Kind::App => {
             rules.messengers.contains(&item.title)
-                && item.footprint.0 as f64 >= rules.messenger_min_gb * GIB
+                && item.footprint.0 as f64 >= rules.messenger_min_gb * GIB as f64
         }
         Kind::Other | Kind::System => false,
     };
@@ -140,14 +137,14 @@ const fn past_threshold(kind: Kind) -> &'static [Action] {
 
 #[cfg(test)]
 mod tests {
+    use crate::fixture;
     use crate::model::{Action, AppMeta, Bytes, Item, ItemId, ItemKey, Kind, Pid, ProcKey};
     use crate::model::{Protected, StartTime};
 
+    use crate::units::{DAY, GIB, HOUR};
+
     use super::{Pin, Rules, preselect};
 
-    const HOUR: u64 = 3600;
-    const DAY: u64 = 86_400;
-    const GIB: u64 = 1 << 30;
     const MAIN: ProcKey = ProcKey {
         pid: Pid(10),
         start: StartTime(1),
@@ -157,12 +154,12 @@ mod tests {
     /// a key, and for an app a main process to ask.
     fn item(kind: Kind) -> Item {
         let app = kind == Kind::App;
+        let id = if app {
+            ItemId::App("Thing".into())
+        } else {
+            ItemId::Tree(MAIN)
+        };
         Item {
-            id: if app {
-                ItemId::App("Thing".into())
-            } else {
-                ItemId::Tree(MAIN)
-            },
             key: Some(if app {
                 ItemKey::App("Thing".into())
             } else {
@@ -171,24 +168,13 @@ mod tests {
                     command: "thing".into(),
                 }
             }),
-            kind,
             title: "Thing".into(),
-            footprint: Bytes(0),
             members: vec![MAIN],
-            host: None,
-            tty: None,
-            age_secs: 0,
-            idle_secs: None,
-            cpu_pct: None,
-            ports: Vec::new(),
-            cwd: None,
-            protected: None,
-            preselected: Action::Keep,
-            agent: None,
             app: app.then(|| AppMeta {
                 bundle: "/Applications/Thing.app".into(),
                 main: Some(MAIN),
             }),
+            ..fixture::item(id, kind)
         }
     }
 

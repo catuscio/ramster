@@ -135,7 +135,7 @@ fn command(args: &[String]) -> Vec<String> {
     let Some((first, rest)) = args.split_first() else {
         return Vec::new();
     };
-    let program = base(first);
+    let program = basename(first);
     if !is_interpreter(program) {
         return iter::once(program.to_owned())
             .chain(rest.iter().map(|a| word(a)))
@@ -189,16 +189,41 @@ fn word(arg: &str) -> String {
         return format!(":{port}");
     }
     if arg.contains('/') {
-        return base(arg).to_owned();
+        return basename(arg).to_owned();
     }
     squash(arg)
 }
 
-fn base(path: &str) -> &str {
+/// The last part of `path`, trailing slashes aside; `path` itself when it
+/// has no other.
+pub fn basename(path: &str) -> &str {
     match path.trim_end_matches('/').rsplit('/').next() {
         Some(name) if !name.is_empty() => name,
         _ => path,
     }
+}
+
+/// `path` with `home`, as whole path components, shown as `~`.
+pub fn tilde(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) if !home.as_os_str().is_empty() => match rest.to_string_lossy() {
+            rest if rest.is_empty() => "~".to_owned(),
+            rest => format!("~/{rest}"),
+        },
+        _ => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// `text` whole when it has at most `head + tail + 3` chars, else its first
+/// `head` and last `tail` chars around ` … `.
+pub fn fit(text: &str, head: usize, tail: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= head + tail + 3 {
+        return text.to_owned();
+    }
+    let head: String = chars[..head].iter().collect();
+    let tail: String = chars[chars.len() - tail..].iter().collect();
+    format!("{head} … {tail}")
 }
 
 fn squash(text: &str) -> String {
@@ -209,7 +234,37 @@ fn squash(text: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{Role, dev_command, dev_parts, join};
+    use super::{Role, dev_command, dev_parts, fit, join, tilde};
+
+    #[test]
+    fn home_shows_as_a_tilde_only_as_whole_path_components() {
+        let home = Path::new("/home/u");
+        for (path, shown) in [
+            ("/home/u", "~"),
+            ("/home/u/web/server.js", "~/web/server.js"),
+            ("/home/user2/web", "/home/user2/web"),
+            ("/srv/home/u", "/srv/home/u"),
+            ("web", "web"),
+        ] {
+            assert_eq!(tilde(Path::new(path), home), shown, "{path}");
+        }
+        assert_eq!(
+            tilde(Path::new("/home/u/web"), Path::new("")),
+            "/home/u/web"
+        );
+    }
+
+    #[test]
+    fn fit_cuts_the_middle_only_past_head_and_tail_and_the_mark() {
+        let text: String = ('a'..='z').collect();
+        assert_eq!(fit(&text, 10, 13), text, "26 chars fit in 10 + 3 + 13");
+        assert_eq!(fit(&text, 10, 12), "abcdefghij … opqrstuvwxyz");
+        assert_eq!(
+            fit("한국어 제목입니다", 2, 2),
+            "한국 … 니다",
+            "counts chars, not bytes"
+        );
+    }
 
     fn dev_title(cwd: Option<&Path>, home: &Path, args: &[String]) -> String {
         join(&dev_parts(cwd, home, args))

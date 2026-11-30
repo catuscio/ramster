@@ -11,11 +11,11 @@ use std::ptr;
 
 use crate::model::ProcKey;
 
+use super::owned::{CFTypeRef, Cf};
 use super::procs::running;
 
 type Id = *mut c_void;
 type Sel = *const c_void;
-type CFTypeRef = *const c_void;
 
 #[link(name = "objc")]
 unsafe extern "C" {
@@ -46,7 +46,6 @@ unsafe extern "C" {
         len: isize,
         is_dir: u8,
     ) -> CFTypeRef;
-    fn CFRelease(object: CFTypeRef);
 }
 
 /// `LSLaunchURLSpec`; `LSOpen.h` packs it to 2 bytes.
@@ -114,15 +113,20 @@ pub fn quit_app(main: ProcKey) -> bool {
 pub fn open_app(bundle: &Path) -> bool {
     let path = bundle.as_os_str().as_bytes();
     // SAFETY: `path` holds the `path.len()` bytes the call is told of; a null
-    // allocator is the default one.
+    // allocator is the default one, and the URL comes back owned or null.
     let url = unsafe {
-        CFURLCreateFromFileSystemRepresentation(ptr::null(), path.as_ptr(), path.len() as isize, 1)
+        Cf::new(CFURLCreateFromFileSystemRepresentation(
+            ptr::null(),
+            path.as_ptr(),
+            path.len() as isize,
+            1,
+        ))
     };
-    if url.is_null() {
+    let Some(url) = url else {
         return false;
-    }
+    };
     let spec = LaunchUrlSpec {
-        app_url: url,
+        app_url: url.get(),
         item_urls: ptr::null(),
         pass_thru_params: ptr::null(),
         launch_flags: LAUNCH_DONT_SWITCH | LAUNCH_DONT_ADD_TO_RECENTS | LAUNCH_ASYNC,
@@ -131,7 +135,5 @@ pub fn open_app(bundle: &Path) -> bool {
     // SAFETY: `spec` has the layout `LSOpen.h` declares, asserted above, and
     // holds a live URL; a null `launched` asks for no URL back.
     let status = unsafe { LSOpenFromURLSpec(&spec, ptr::null_mut()) };
-    // SAFETY: `url` came from a Create call, checked not null, released once.
-    unsafe { CFRelease(url) };
     status == 0
 }

@@ -1,26 +1,19 @@
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::ptr;
 
 use crate::model::Bytes;
 
-type CFTypeRef = *const c_void;
-type IoObject = u32;
+use super::owned::{CFTypeRef, Cf, Io};
 
-const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOServiceMatching(name: *const c_char) -> CFTypeRef;
-    fn IOServiceGetMatchingServices(
-        main_port: u32,
-        matching: CFTypeRef,
-        iter: *mut IoObject,
-    ) -> i32;
-    fn IOIteratorNext(iter: IoObject) -> IoObject;
-    fn IOObjectRelease(object: IoObject) -> i32;
+    fn IOServiceGetMatchingServices(main_port: u32, matching: CFTypeRef, iter: *mut u32) -> i32;
+    fn IOIteratorNext(iter: u32) -> u32;
     fn IORegistryEntryCreateCFProperty(
-        entry: IoObject,
+        entry: u32,
         key: CFTypeRef,
         alloc: CFTypeRef,
         options: u32,
@@ -29,44 +22,18 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    fn CFStringCreateWithCString(alloc: CFTypeRef, text: *const c_char, encoding: u32)
-    -> CFTypeRef;
     fn CFGetTypeID(object: CFTypeRef) -> usize;
     fn CFDictionaryGetTypeID() -> usize;
     fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
     fn CFNumberGetTypeID() -> usize;
     fn CFNumberGetValue(number: CFTypeRef, kind: isize, out: *mut c_void) -> u8;
-    fn CFRelease(object: CFTypeRef);
-}
-
-/// A CoreFoundation object this code created or copied, released on drop.
-struct Owned(CFTypeRef);
-
-impl Owned {
-    fn string(text: &CStr) -> Option<Self> {
-        // SAFETY: `text` is a NUL-terminated C string; bytes that are not
-        // UTF-8 make the call return null, handled below. A null allocator
-        // is the default one.
-        let s = unsafe {
-            CFStringCreateWithCString(ptr::null(), text.as_ptr(), K_CF_STRING_ENCODING_UTF8)
-        };
-        (!s.is_null()).then_some(Self(s))
-    }
-}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        // SAFETY: `Owned` holds only a non-null object this code created or
-        // copied, so it owns one reference, released once, here.
-        unsafe { CFRelease(self.0) };
-    }
 }
 
 /// Sum of "Alloc system memory" across IOAccelerator services, as `ioreg -c IOAccelerator` shows it.
 pub fn alloc_system_memory() -> Option<Bytes> {
-    let stats_key = Owned::string(c"PerformanceStatistics")?;
-    let alloc_key = Owned::string(c"Alloc system memory")?;
-    let mut iter: IoObject = 0;
+    let stats_key = Cf::string(c"PerformanceStatistics")?;
+    let alloc_key = Cf::string(c"Alloc system memory")?;
+    let mut iter = 0;
     // SAFETY: the class name is NUL-terminated; the matching dictionary
     // `IOServiceMatching` returns is consumed by the call, null or not, and
     // `iter` is a place for the iterator. Port 0 is the default main port.
@@ -76,41 +43,38 @@ pub fn alloc_system_memory() -> Option<Bytes> {
     if kr != 0 {
         return None;
     }
+    // SAFETY: on success the call hands this code the iterator to release.
+    let iter = unsafe { Io::new(iter) }?;
     let mut total = None;
-    loop {
-        // SAFETY: `iter` is the iterator the call above returned on success.
-        let entry = unsafe { IOIteratorNext(iter) };
-        if entry == 0 {
-            break;
-        }
-        if let Some(n) = entry_alloc(entry, &stats_key, &alloc_key) {
+    // SAFETY: `iter` is a live iterator; each object it hands over is this
+    // code's to release, and 0 ends it.
+    while let Some(entry) = unsafe { Io::new(IOIteratorNext(iter.get())) } {
+        if let Some(n) = entry_alloc(&entry, &stats_key, &alloc_key) {
             total = Some(total.unwrap_or(0) + n);
         }
-        // SAFETY: `entry` is a non-zero object the iterator handed over,
-        // released once.
-        unsafe { IOObjectRelease(entry) };
     }
-    // SAFETY: `iter` is the iterator this function got, released once.
-    unsafe { IOObjectRelease(iter) };
     total.map(Bytes)
 }
 
-fn entry_alloc(entry: IoObject, stats_key: &Owned, alloc_key: &Owned) -> Option<u64> {
+fn entry_alloc(entry: &Io, stats_key: &Cf, alloc_key: &Cf) -> Option<u64> {
     // SAFETY: `entry` is a live registry entry and `stats_key` a live
     // CFString; the result is a copy this code owns, or null.
-    let stats = unsafe { IORegistryEntryCreateCFProperty(entry, stats_key.0, ptr::null(), 0) };
-    if stats.is_null() {
-        return None;
-    }
-    let stats = Owned(stats);
-    // SAFETY: `stats.0` is a live, non-null CF object; both calls only read.
-    let is_dict = unsafe { CFGetTypeID(stats.0) == CFDictionaryGetTypeID() };
+    let stats = unsafe {
+        Cf::new(IORegistryEntryCreateCFProperty(
+            entry.get(),
+            stats_key.get(),
+            ptr::null(),
+            0,
+        ))
+    }?;
+    // SAFETY: `stats` is a live CF object; both calls only read.
+    let is_dict = unsafe { CFGetTypeID(stats.get()) == CFDictionaryGetTypeID() };
     if !is_dict {
         return None;
     }
-    // SAFETY: `stats.0` is a CFDictionary, checked just above, and
-    // `alloc_key` a live CFString; the value is borrowed from the dictionary.
-    let number = unsafe { CFDictionaryGetValue(stats.0, alloc_key.0) };
+    // SAFETY: `stats` is a CFDictionary, checked just above, and `alloc_key`
+    // a live CFString; the value is borrowed from the dictionary.
+    let number = unsafe { CFDictionaryGetValue(stats.get(), alloc_key.get()) };
     // SAFETY: `number` is a live, non-null CF object, checked first.
     if number.is_null() || unsafe { CFGetTypeID(number) != CFNumberGetTypeID() } {
         return None;

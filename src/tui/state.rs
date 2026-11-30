@@ -5,13 +5,16 @@ use ratatui::layout::Size;
 
 use crate::act::{self, Refusal, Request};
 use crate::held::Window;
-use crate::model::{Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Sample, Snapshot};
+use crate::model::{
+    Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Sample, Snapshot, total,
+};
 use crate::rules::{self, Pin, Rules};
 use crate::tab::Tab;
 use crate::title::title;
+use crate::units::MB;
 
 /// Rows under this footprint wait behind a `... N more` line.
-pub const SMALL: Bytes = Bytes(50 << 20);
+pub const SMALL: Bytes = Bytes(50 * MB);
 /// Terminal lines that are neither list lines nor the panel: the RAM line,
 /// the tab bar, the list's two borders and its column titles, the status and
 /// key lines. A filter's list has no column titles of its own.
@@ -89,6 +92,10 @@ pub struct State {
     pub samples: Vec<Sample>,
     /// The terminal's size.
     pub size: Size,
+    /// What `plan` decides for each non-keep choice, worked out when the
+    /// confirmation opens and again on each refresh while it is open; empty
+    /// while it is closed.
+    pub pending: Vec<Pending>,
 }
 
 /// Where one list stands.
@@ -98,6 +105,9 @@ struct Place {
     cursor: Option<ItemId>,
     /// The first list line on screen.
     scroll: usize,
+    /// The line the cursor was on when `settle` last placed it, 0 with no
+    /// cursor: where the next event finds it.
+    line: usize,
 }
 
 /// A list the screen can show: one tab, or what a filter matches on all of
@@ -175,9 +185,11 @@ pub enum Line<'a> {
     },
 }
 
-/// What one non-keep choice would do, as `plan` decides it now.
-pub struct Pending<'a> {
-    pub item: &'a Item,
+/// What one non-keep choice would do, as `plan` decided it.
+pub struct Pending {
+    pub id: ItemId,
+    /// The row's title.
+    pub title: String,
     pub action: Action,
     pub by: By,
     /// The number of processes it would signal and their summed footprint.
@@ -228,12 +240,14 @@ fn selectable_rows(lines: &[Line]) -> Vec<(usize, ItemId)> {
         .collect()
 }
 
-pub fn total<'a>(items: impl IntoIterator<Item = &'a Item>) -> Bytes {
-    Bytes(items.into_iter().map(|i| i.footprint.0).sum())
-}
-
 pub fn update(state: &mut State, event: Event) -> Effect {
-    let before = state.cursor_lines();
+    let before: Vec<(View, usize)> = state
+        .views()
+        .into_iter()
+        .map(|view| (view, state.place(view).line))
+        .collect();
+    let refreshed = matches!(event, Event::Refresh(..));
+    let confirming = state.mode == Mode::Confirm;
     let effect = match event {
         Event::Key(key) => state.key(key),
         Event::Refresh(snapshot, inventory) => {
@@ -254,6 +268,11 @@ pub fn update(state: &mut State, event: Event) -> Effect {
         }
     };
     state.settle(&before);
+    if state.mode != Mode::Confirm {
+        state.pending.clear();
+    } else if refreshed || !confirming {
+        state.pending = state.plan();
+    }
     effect
 }
 
@@ -278,6 +297,7 @@ impl State {
             window: Window::Day,
             samples: Vec::new(),
             size,
+            pending: Vec::new(),
         };
         state.choices = state.chosen_again();
         state.tab = Tab::ALL
@@ -403,32 +423,31 @@ impl State {
             .collect()
     }
 
-    fn requests(&self) -> Vec<Request> {
-        self.chosen()
-            .into_iter()
+    fn plan(&self) -> Vec<Pending> {
+        let chosen = self.chosen();
+        let requests: Vec<Request> = chosen
+            .iter()
             .map(|(item, choice)| Request {
                 id: item.id.clone(),
                 action: choice.action,
             })
-            .collect()
-    }
-
-    pub fn pending(&self) -> Vec<Pending<'_>> {
-        let decisions = act::plan(&self.inventory, &self.snapshot, &self.requests());
-        self.chosen()
+            .collect();
+        let decisions = act::plan(&self.inventory, &self.snapshot, &requests);
+        chosen
             .into_iter()
             .zip(decisions)
             .map(|((item, choice), decision)| Pending {
-                item,
+                id: item.id.clone(),
+                title: title(item, &self.snapshot).into_owned(),
                 action: choice.action,
                 by: choice.by,
                 result: decision.targets().map(|targets| {
                     let footprint = targets
                         .iter()
                         .filter_map(|k| self.snapshot.procs.get(&k.pid)?.own.as_ref())
-                        .map(|own| own.footprint.0)
+                        .map(|own| own.footprint)
                         .sum();
-                    (targets.len(), Bytes(footprint))
+                    (targets.len(), footprint)
                 }),
             })
             .collect()
@@ -450,19 +469,6 @@ impl State {
             && !self.show_small
             && item.footprint < SMALL
             && self.choice(&item.id) == Action::Keep
-    }
-
-    /// Each list in `views()` with the line its cursor is on.
-    fn cursor_lines(&self) -> Vec<(View, usize)> {
-        self.views()
-            .into_iter()
-            .map(|view| {
-                let cursor = self.place(view).cursor.as_ref();
-                let lines = self.lines_in(view);
-                let line = cursor.and_then(|c| lines.iter().position(|l| selectable(l) == Some(c)));
-                (view, line.unwrap_or(0))
-            })
-            .collect()
     }
 
     fn key(&mut self, key: KeyEvent) -> Effect {
@@ -539,7 +545,14 @@ impl State {
 
     fn confirm(&mut self, code: KeyCode) -> Effect {
         match code {
-            KeyCode::Char('y') | KeyCode::Enter => Effect::Run(self.requests()),
+            KeyCode::Char('y') | KeyCode::Enter => {
+                let pending = self.pending.iter();
+                let requests = pending.map(|p| Request {
+                    id: p.id.clone(),
+                    action: p.action,
+                });
+                Effect::Run(requests.collect())
+            }
             KeyCode::Char('n') | KeyCode::Esc => {
                 self.mode = Mode::Browse;
                 Effect::None
@@ -710,6 +723,7 @@ impl State {
 
         let place = self.place_mut(view);
         place.cursor = current.as_ref().map(|(_, id)| id.clone());
+        place.line = current.as_ref().map_or(0, |&(line, _)| line);
         if let Some((line, _)) = current {
             let top = line - headers_above;
             if top < place.scroll {
@@ -727,14 +741,15 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
 
     use crate::act::Request;
+    use crate::fixture::{listing, procs, server_key, spec, start, tree};
     use crate::held::Window;
-    use crate::model::{Action, Bytes, ItemId, ItemKey, Kind, Pid};
+    use crate::model::{Action, Bytes, ItemId, ItemKey, Kind, Pid, Proc};
     use crate::rules::Pin;
     use crate::tab::Tab;
 
-    use super::super::fixture::{
-        MB, chars, key, listing, procs, rules, server_key, size, start, state, tall, tree,
-    };
+    use crate::units::MB;
+
+    use super::super::fixture::{chars, key, rules, size, state, tall};
     use ratatui::layout::Size;
 
     use super::{
@@ -887,25 +902,23 @@ mod tests {
     #[test]
     fn app_rows_cycle_restart_and_quit_unless_not_ours_or_not_running() {
         let mut machine = procs();
-        let notes = machine.iter().find(|p| p.pid.0 == 510).unwrap().clone();
-        for (pid, path) in [
-            (
-                520,
-                "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
-            ),
-            (
-                530,
-                "/Applications/Clock.app/Contents/PlugIns/W.appex/Contents/MacOS/W",
-            ),
-        ] {
-            let mut proc = notes.clone();
-            proc.pid = Pid(pid);
-            proc.path = Some(path.into());
-            let own = proc.own.as_mut().unwrap();
-            own.start = start(pid);
-            own.footprint = Bytes(300 * MB);
-            machine.push(proc);
-        }
+        machine.extend(
+            [
+                spec(
+                    520,
+                    1,
+                    "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+                    &[],
+                ),
+                spec(
+                    530,
+                    1,
+                    "/Applications/Clock.app/Contents/PlugIns/W.appex/Contents/MacOS/W",
+                    &[],
+                ),
+            ]
+            .map(|s| Proc::from(s.mb(300))),
+        );
         let (snapshot, inventory) = listing(machine);
         let mut s = State::new(snapshot, inventory, rules(&[]), size(CHROME + 40));
 
@@ -1060,11 +1073,8 @@ mod tests {
 
         press(&mut s, &[KeyCode::Enter]);
         assert_eq!(s.mode, Mode::Confirm);
-        let pending: Vec<(ItemId, Action)> = s
-            .pending()
-            .into_iter()
-            .map(|p| (p.item.id.clone(), p.action))
-            .collect();
+        let pending: Vec<(ItemId, Action)> =
+            s.pending.iter().map(|p| (p.id.clone(), p.action)).collect();
         assert_eq!(
             pending,
             [(tree(300), session), (tree(200), Action::Kill)],
@@ -1435,6 +1445,25 @@ mod tests {
     }
 
     #[test]
+    fn the_confirmation_is_planned_when_it_opens_and_again_on_each_refresh() {
+        let mut s = tall();
+        go_to(&mut s, &tree(200));
+        press(&mut s, &[KeyCode::Char(' '), KeyCode::Enter]);
+        let results = |s: &State| s.pending.iter().map(|p| p.result).collect::<Vec<_>>();
+        assert_eq!(results(&s), [Ok((2, Bytes(350 * MB)))]);
+
+        let without_child = procs().into_iter().filter(|p| p.pid != Pid(201)).collect();
+        let (snapshot, inventory) = listing(without_child);
+        let _ = update(&mut s, Event::Refresh(Box::new(snapshot), inventory));
+        assert_eq!(s.mode, Mode::Confirm);
+        assert_eq!(
+            results(&s),
+            [Ok((1, Bytes(300 * MB)))],
+            "planned again on the refresh"
+        );
+    }
+
+    #[test]
     fn confirming_runs_every_choice_and_cancelling_runs_nothing() {
         let mut s = tall();
         go_to(&mut s, &tree(460));
@@ -1445,9 +1474,9 @@ mod tests {
         assert_eq!(press(&mut s, &[KeyCode::Enter]), [Effect::None]);
         assert_eq!(s.mode, Mode::Confirm);
         let pending: Vec<_> = s
-            .pending()
-            .into_iter()
-            .map(|p| (p.item.id.clone(), p.action, p.result))
+            .pending
+            .iter()
+            .map(|p| (p.id.clone(), p.action, p.result))
             .collect();
         assert_eq!(
             pending,

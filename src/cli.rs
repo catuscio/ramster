@@ -1,28 +1,26 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::act::{self, Decision, Outcome, Request};
+use crate::act::{Outcome, Request};
+use crate::agents::Transcripts;
 use crate::config::{self, Config};
-use crate::model::{
-    Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Pid, ProcKey, Protected, Sample,
-    Snapshot,
-};
+use crate::model::{Action, Inventory, Item, ItemId, ItemKey, Kind, Protected, total};
 use crate::rules::{self, Pin, Rules};
-use crate::show::{self, dur, section, size};
-use crate::{agents, held, history, inventory, sys};
+use crate::run::{self, Options};
+use crate::show::{self, dur, section};
+use crate::title::fit;
+use crate::{held, history, sys};
 
-/// The two snapshots `measure` compares, so CPU is a rate over this window.
-const CPU_WINDOW: Duration = Duration::from_millis(250);
 const SYSTEM_ROWS: usize = 8;
-const TITLE_CHARS: usize = 100;
-const DEFAULT_WAIT: Duration = Duration::from_secs(10);
+/// A title keeps this many chars from its start and its end around ` … `,
+/// 100 in all.
+const TITLE: (usize, usize) = (40, 57);
 pub const APPLY_USAGE: &str =
     "ramster apply [--dry-run] [--force] [--wait <secs>] [--json] <id>=<action> ...";
 pub const RULE_USAGE: &str =
@@ -31,7 +29,7 @@ pub const RULE_USAGE: &str =
 /// Also records a sample in `history` when one is due there; a history it
 /// cannot read or write changes nothing.
 pub fn list(json: bool, rules: &Rules, history: &Path) -> ExitCode {
-    let (snapshot, mut inventory) = measure();
+    let (snapshot, mut inventory) = run::measure(&mut Transcripts::default());
     let _ = history::append_if_due(history, &held::sample(&snapshot, &inventory));
     rules::preselect(&mut inventory.items, rules);
     if json {
@@ -41,23 +39,11 @@ pub fn list(json: bool, rules: &Rules, history: &Path) -> ExitCode {
     }
 }
 
-/// A snapshot and its inventory, with CPU measured against a snapshot taken
-/// `CPU_WINDOW` earlier. Nothing is preselected yet.
-pub fn measure() -> (Snapshot, Inventory) {
-    let started = Instant::now();
-    let prev = sys::snapshot();
-    let agents = agents::read(&prev);
-    thread::sleep(CPU_WINDOW.saturating_sub(started.elapsed()));
-    let now = sys::snapshot();
-    let inventory = inventory::build(&now, Some(&prev), &agents);
-    (now, inventory)
-}
-
 /// `ramster sample`: records the machine now in `history`, however recent its
 /// newest sample, and prints the line and the file. Exits 1 when it cannot
 /// write the file.
 pub fn sample(history: &Path) -> ExitCode {
-    let sample = sample_of(&sys::snapshot());
+    let sample = run::sample_of(&sys::snapshot());
     if let Err(e) = history::append(history, &sample) {
         eprintln!("ramster: {}: {e}", history.display());
         return ExitCode::FAILURE;
@@ -68,41 +54,6 @@ pub fn sample(history: &Path) -> ExitCode {
         history.display()
     );
     emit(|out| out.write_all(text.as_bytes()))
-}
-
-/// What `snapshot` measured, as a history sample.
-fn sample_of(snapshot: &Snapshot) -> Sample {
-    held::sample(snapshot, &inventory::build(snapshot, None, &HashMap::new()))
-}
-
-/// Records in `history` the machine as a run left it, `after`, so the
-/// history shows what the run released. A history it cannot write changes
-/// nothing.
-pub fn record_run(history: &Path, after: &Snapshot) {
-    let _ = history::append(history, &sample_of(after));
-}
-
-/// How many targets of a run are no longer running, and their footprint
-/// before the run. A quit whose request was not sent ended nothing.
-pub fn ended(before: &Snapshot, decisions: &[Decision], outcomes: &[Outcome]) -> (usize, Bytes) {
-    let mut gone: HashSet<ProcKey> = HashSet::new();
-    for (decision, outcome) in decisions.iter().zip(outcomes) {
-        let Ok(targets) = decision.targets() else {
-            continue;
-        };
-        let alive: &[Pid] = match outcome {
-            Outcome::Survived { pids } => pids,
-            Outcome::Done { .. } => &[],
-            Outcome::WouldRun { .. } | Outcome::Kept | Outcome::Refused { .. } => continue,
-        };
-        gone.extend(targets.iter().filter(|t| !alive.contains(&t.pid)));
-    }
-    let bytes = gone
-        .iter()
-        .filter_map(|t| before.procs.get(&t.pid)?.own.as_ref())
-        .map(|own| own.footprint.0)
-        .sum();
-    (gone.len(), Bytes(bytes))
 }
 
 /// `ramster rule`: puts keys on the keep or clean list, takes them off both,
@@ -219,21 +170,11 @@ pub fn apply(args: &[&str], history: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let snapshot = sys::snapshot();
-    let inventory = inventory::build(&snapshot, None, &HashMap::new());
-    let decisions = act::plan(&inventory, &snapshot, &args.requests);
-    let outcomes = if args.dry_run {
-        act::preview(&decisions)
-    } else {
-        act::execute(&decisions, args.wait, args.force)
-    };
-    if !args.dry_run && ended(&snapshot, &decisions, &outcomes).0 > 0 {
-        record_run(history, &sys::snapshot());
-    }
+    let run = run::run(&args.requests, args.options, history);
     let reports: Vec<Report> = args
         .requests
         .iter()
-        .zip(outcomes)
+        .zip(&run.outcomes)
         .map(|(req, outcome)| Report {
             id: &req.id,
             action: req.action,
@@ -245,14 +186,14 @@ pub fn apply(args: &[&str], history: &Path) -> ExitCode {
     } else {
         emit(|out| {
             reports.iter().try_for_each(|r| {
-                let line = show::outcome(r.id, r.action, &r.outcome, args.force);
+                let line = show::outcome(r.id, r.action, r.outcome, args.options.force);
                 writeln!(out, "{line}")
             })
         })
     };
     if printed != ExitCode::SUCCESS {
         printed
-    } else if reports.iter().all(|r| r.outcome.succeeded()) {
+    } else if run.succeeded() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -262,33 +203,29 @@ pub fn apply(args: &[&str], history: &Path) -> ExitCode {
 #[derive(Debug, PartialEq)]
 struct ApplyArgs {
     requests: Vec<Request>,
-    wait: Duration,
-    force: bool,
+    options: Options,
     json: bool,
-    dry_run: bool,
 }
 
 impl ApplyArgs {
     fn parse(args: &[&str]) -> Result<Self, String> {
         let mut parsed = ApplyArgs {
             requests: Vec::new(),
-            wait: DEFAULT_WAIT,
-            force: false,
+            options: Options::default(),
             json: false,
-            dry_run: false,
         };
         let mut args = args.iter();
         while let Some(&arg) = args.next() {
             match arg {
-                "--force" => parsed.force = true,
+                "--force" => parsed.options.force = true,
                 "--json" => parsed.json = true,
-                "--dry-run" => parsed.dry_run = true,
+                "--dry-run" => parsed.options.dry_run = true,
                 "--wait" => {
                     let secs = args.next().ok_or("--wait needs a number of seconds")?;
                     let secs = secs
                         .parse()
                         .map_err(|_| format!("--wait takes whole seconds, not {secs:?}"))?;
-                    parsed.wait = Duration::from_secs(secs);
+                    parsed.options.wait = Duration::from_secs(secs);
                 }
                 _ if arg.starts_with('-') => return Err(format!("unknown option {arg:?}")),
                 _ => parsed.requests.push(arg.parse()?),
@@ -310,7 +247,7 @@ struct Report<'a> {
     id: &'a ItemId,
     action: Action,
     #[serde(flatten)]
-    outcome: Outcome,
+    outcome: &'a Outcome,
 }
 
 pub fn print_json(value: &impl serde::Serialize) -> ExitCode {
@@ -332,7 +269,7 @@ fn emit(write: impl FnOnce(&mut io::StdoutLock) -> io::Result<()>) -> ExitCode {
 }
 
 fn render(inv: &Inventory) -> String {
-    let mut out = show::header(inv);
+    let mut out = header(inv);
     out.push('\n');
     for items in inv.items.chunk_by(|a, b| a.kind == b.kind) {
         let kind = items[0].kind;
@@ -341,7 +278,7 @@ fn render(inv: &Inventory) -> String {
             "\n{} ({})  {}",
             section(kind),
             items.len(),
-            size(total(items))
+            total(items)
         );
         let shown = if kind == Kind::System {
             SYSTEM_ROWS
@@ -352,7 +289,7 @@ fn render(inv: &Inventory) -> String {
             let _ = writeln!(out, "  {}", row(item));
         }
         if let Some(rest) = items.get(shown..).filter(|rest| !rest.is_empty()) {
-            let _ = writeln!(out, "  ... {} more, {}", rest.len(), size(total(rest)));
+            let _ = writeln!(out, "  ... {} more, {}", rest.len(), total(rest));
         }
     }
     if inv.other_users_procs > 0 {
@@ -365,11 +302,34 @@ fn render(inv: &Inventory) -> String {
     out
 }
 
+/// `RAM 23.0/24GB  wired 16.6  leak 12.1GB (+235MB/day)  swap 3.2G`, the
+/// leak part only when there is one.
+fn header(inv: &Inventory) -> String {
+    let header = show::header(inv);
+    let mut out = format!(
+        "RAM {:.1}/{:.0}GB  wired {:.1}",
+        header.used.gib(),
+        header.ram.gib(),
+        header.wired.gib(),
+    );
+    if let Some(leak) = header.leak {
+        let _ = write!(
+            out,
+            "  leak {:.1}GB (+{:.0}MB/day)",
+            leak.bytes.gib(),
+            leak.bytes_per_day.mb(),
+        );
+    }
+    let _ = write!(out, "  swap {}", header.swap);
+    out
+}
+
 /// One line per item: footprint, the action the rules preselect when it is
 /// not keep, id, what matters for its kind, title (app and system ids
 /// already carry it), and a marker on what runs this command.
 fn row(item: &Item) -> String {
-    let title = fit(&item.title, TITLE_CHARS);
+    let (head, tail) = TITLE;
+    let title = fit(&item.title, head, tail);
     let detail = match item.kind {
         Kind::AgentSession => format!("{:<8}  {title}", show::session(item)),
         Kind::DevServer | Kind::Daemon | Kind::Other => {
@@ -396,35 +356,37 @@ fn row(item: &Item) -> String {
     };
     format!(
         "{:>6}  {preselected:<9}  {:<22}  {detail}{current}",
-        size(item.footprint),
+        item.footprint,
         item.id.to_string(),
     )
-}
-
-fn total(items: &[Item]) -> Bytes {
-    Bytes(items.iter().map(|i| i.footprint.0).sum())
-}
-
-fn fit(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
-        return text.to_owned();
-    }
-    let head = max * 2 / 5;
-    let tail = max - head - 3;
-    let head: String = chars[..head].iter().collect();
-    let tail: String = chars[chars.len() - tail..].iter().collect();
-    format!("{head} … {tail}")
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use crate::model::ItemKey;
+    use crate::fixture::{inventory, procs, snapshot};
+    use crate::model::{Bytes, ItemKey, Leak};
     use crate::rules::Pin;
+    use crate::units::{GIB, MB};
 
-    use super::{ApplyArgs, RuleArgs};
+    use super::{ApplyArgs, RuleArgs, header};
+
+    #[test]
+    fn the_header_says_ram_wired_the_leak_when_there_is_one_and_swap() {
+        let mut inventory = inventory(&snapshot(procs()));
+        inventory.host.swap_used = Bytes(3 * GIB / 2);
+        assert_eq!(header(&inventory), "RAM 22.0/24GB  wired 8.0  swap 1.5G");
+        inventory.leak = Some(Leak {
+            zone: "data.kalloc.1024".into(),
+            bytes: Bytes(12 * GIB),
+            bytes_per_day: Bytes(235 * MB),
+        });
+        assert_eq!(
+            header(&inventory),
+            "RAM 22.0/24GB  wired 8.0  leak 12.0GB (+235MB/day)  swap 1.5G"
+        );
+    }
 
     #[test]
     fn rule_takes_a_verb_and_keys_or_list() {
@@ -492,12 +454,12 @@ mod tests {
             .map(|r| format!("{}={}", r.id, r.action))
             .collect();
         assert_eq!(requests, ["tree:12@345=kill", "app:Slack=keep"]);
-        assert_eq!(args.wait, Duration::from_secs(3));
-        assert!(args.force && args.json && args.dry_run);
+        assert_eq!(args.options.wait, Duration::from_secs(3));
+        assert!(args.options.force && args.json && args.options.dry_run);
 
         let plain = ApplyArgs::parse(&["group:zsh=keep"]).unwrap();
-        assert_eq!(plain.wait, Duration::from_secs(10));
-        assert!(!plain.force && !plain.json && !plain.dry_run);
+        assert_eq!(plain.options.wait, Duration::from_secs(10));
+        assert!(!plain.options.force && !plain.json && !plain.options.dry_run);
     }
 
     #[test]

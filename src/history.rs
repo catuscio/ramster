@@ -1,10 +1,11 @@
 //! The history file: one sample per line as JSON, added each time `ramster`
 //! records one and cut back to the newest when it grows long.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::file;
 use crate::model::Sample;
 
 /// Past this many lines the file is rewritten with the newest `KEEP` samples.
@@ -96,29 +97,13 @@ pub fn append(path: &Path, sample: &Sample) -> io::Result<()> {
     if lines(&had).count() >= MAX_LINES {
         let mut samples = parse(&had);
         samples.push(*sample);
-        return replace(dir, path, &samples[samples.len().saturating_sub(KEEP)..]);
+        let kept = &samples[samples.len().saturating_sub(KEEP)..];
+        let text: String = kept.iter().map(|s| line(s) + "\n").collect();
+        return file::replace(dir, path, text.as_bytes());
     }
     let cut = !had.is_empty() && !had.ends_with(b"\n");
     let text = format!("{}{}\n", if cut { "\n" } else { "" }, line(sample));
     file.write_all(text.as_bytes())
-}
-
-/// Replaces `path` with one line per sample through a temporary file in
-/// `dir`, its folder, so a reader sees the old file or the new one.
-fn replace(dir: &Path, path: &Path, samples: &[Sample]) -> io::Result<()> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let text: String = samples.iter().map(|s| line(s) + "\n").collect();
-    let written = File::create(&temp)
-        .and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temp, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    written
 }
 
 #[cfg(test)]
@@ -128,6 +113,7 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::model::{Bytes, Sample};
+    use crate::units::GIB;
 
     use super::{KEEP, MAX_LINES, append, append_if_due, due, line, read};
 
@@ -162,7 +148,7 @@ mod tests {
 
     /// A made-up sample taken at `at`.
     fn sample(at: u64) -> Sample {
-        let gb = |n: u64| Bytes(n << 30);
+        let gb = |n: u64| Bytes(n * GIB);
         Sample {
             at,
             boot: 1_000,
@@ -214,7 +200,7 @@ mod tests {
         expected.sort();
         assert_eq!(fields, expected);
         assert!(json.as_object().unwrap().values().all(|v| v.is_u64()));
-        assert_eq!(json["apps"], 10u64 << 30);
+        assert_eq!(json["apps"], 10 * GIB);
         assert_eq!(
             serde_json::from_str::<Sample>(&text).unwrap(),
             sample(5_000)

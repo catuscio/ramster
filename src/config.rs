@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::file;
 use crate::model::ItemKey;
 use crate::rules::{Pin, Rules};
 
@@ -118,25 +119,11 @@ pub fn save(path: &Path, rules: &Rules) -> Result<(), Error> {
         reason: e.to_string(),
     };
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+    let (Some(dir), Some(_)) = (target.parent(), target.file_name()) else {
         return Err(fail(io::Error::other("not a file path")));
     };
     fs::create_dir_all(dir).map_err(fail)?;
-    let temp = dir.join(format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let written = File::create(&temp)
-        .and_then(|mut file| {
-            file.write_all(render(rules).as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temp, &target));
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    written.map_err(fail)
+    file::replace(dir, &target, render(rules).as_bytes()).map_err(fail)
 }
 
 #[cfg(test)]

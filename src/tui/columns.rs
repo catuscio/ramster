@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::model::{Action, AgentStatus, Bytes, Item, Snapshot};
-use crate::show::{self, dur, size};
+use crate::show::{self, dur};
 use crate::tab::Tab;
 use crate::title::{Parts, Role, title_parts};
 
@@ -229,7 +229,7 @@ pub fn cell(placed: &Placed, row: &Row, theme: Theme) -> Line<'static> {
         }
         Cell::Procs => vec![Span::raw(item.members.len().to_string())],
         Cell::Memory => vec![Span::styled(
-            size(item.footprint),
+            item.footprint.to_string(),
             theme.heat(item.footprint),
         )],
         Cell::Bar => vec![Span::styled(

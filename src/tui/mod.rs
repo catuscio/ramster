@@ -8,7 +8,6 @@ mod state;
 mod theme;
 mod view;
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,11 +18,14 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event as Input, KeyEventKind};
 use ratatui::layout::Size;
 
-use crate::act::{self, Outcome, Request};
+use crate::act::Request;
+use crate::agents::{self, Transcripts};
+use crate::inventory::{self, Tree};
 use crate::model::{Bytes, Host, Snapshot};
 use crate::rules::Rules;
-use crate::show::{self, size};
-use crate::{agents, cli, config, held, history, inventory, sys};
+use crate::run::{self, Options};
+use crate::show;
+use crate::{config, held, history, sys};
 
 use state::{Effect, Event, State, update};
 use theme::Theme;
@@ -35,8 +37,6 @@ const PUSH_TITLE: &str = "\x1b[22;0t";
 const SET_TITLE: &str = "\x1b]0;\u{1F439} RAMster\x07";
 /// Brings back the titles `PUSH_TITLE` saved.
 const POP_TITLE: &str = "\x1b[23;0t";
-/// How long a run waits for SIGTERM to end its targets: `apply`'s default.
-const WAIT: Duration = Duration::from_secs(10);
 
 /// `rules` are what `path` holds now; `K` and `C` write changes to them back
 /// there. The chart shows the samples in `history`, which records one more
@@ -104,7 +104,8 @@ fn pick(
     path: &Path,
     history: &Path,
 ) -> io::Result<Option<Vec<Request>>> {
-    let (snapshot, inventory) = cli::measure();
+    let mut transcripts = Transcripts::default();
+    let (snapshot, inventory) = run::measure(&mut transcripts);
     let _ = history::append_if_due(history, &held::sample(&snapshot, &inventory));
     let samples = history::read(history).unwrap_or_default();
     let mut state = State::new(snapshot, inventory, rules, terminal.size()?);
@@ -120,13 +121,13 @@ fn pick(
             }
         } else {
             due = Instant::now() + REFRESH;
-            refresh(&state.snapshot)
+            refresh(&state.snapshot, &mut transcripts)
         };
         match update(&mut state, event) {
             Effect::None => {}
             Effect::Refresh => {
                 due = Instant::now() + REFRESH;
-                let event = refresh(&state.snapshot);
+                let event = refresh(&state.snapshot, &mut transcripts);
                 let _ = update(&mut state, event);
             }
             Effect::Pin(key, pin) => {
@@ -144,38 +145,33 @@ fn pick(
     }
 }
 
-/// A new listing, with CPU measured since `prev`.
-fn refresh(prev: &Snapshot) -> Event {
+/// A new listing, with CPU measured since `prev` and the sessions' files
+/// read through `transcripts`.
+fn refresh(prev: &Snapshot, transcripts: &mut Transcripts) -> Event {
     let snapshot = sys::snapshot();
-    let inventory = inventory::build(&snapshot, Some(prev), &agents::read(&snapshot));
+    let tree = Tree::new(&snapshot);
+    let agents = agents::read(&tree, transcripts);
+    let inventory = inventory::build(&tree, Some(prev), &agents);
     Event::Refresh(Box::new(snapshot), inventory)
 }
 
-/// Runs `requests` through the same `plan` and `execute` as `apply`, on a
-/// fresh inventory, then prints one line per request and what changed.
-/// Exits as `apply` does, and records a sample in `history` as it does.
+/// Runs `requests` as `apply` does with its defaults, then prints one line
+/// per request and what changed. Exits as `apply` does.
 fn apply(requests: &[Request], history: &Path) -> ExitCode {
-    let before = sys::snapshot();
-    let inventory = inventory::build(&before, None, &HashMap::new());
-    let decisions = act::plan(&inventory, &before, requests);
-    let outcomes = act::execute(&decisions, WAIT, false);
-    let after = sys::snapshot();
-    let ended = cli::ended(&before, &decisions, &outcomes);
-    if ended.0 > 0 {
-        cli::record_run(history, &after);
-    }
-
+    let run = run::run(requests, Options::default(), history);
     let mut out = String::new();
-    for (req, outcome) in requests.iter().zip(&outcomes) {
+    for (req, outcome) in requests.iter().zip(&run.outcomes) {
         let _ = writeln!(
             out,
             "{}",
             show::outcome(&req.id, req.action, outcome, false)
         );
     }
-    out += &summary(&before.host, &after.host, ended);
+    if let Some(after) = &run.after {
+        out += &summary(&run.before.host, &after.host, run.ended());
+    }
     let printed = io::stdout().lock().write_all(out.as_bytes());
-    if printed.is_ok() && outcomes.iter().all(Outcome::succeeded) {
+    if printed.is_ok() && run.succeeded() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -186,16 +182,15 @@ fn summary(before: &Host, after: &Host, (count, bytes): (usize, Bytes)) -> Strin
     let line = |label: &str, host: &Host| {
         format!(
             "{label:<7} RAM used {:>6}  free {:>6}  swap used {:>6}\n",
-            size(Bytes(host.ram.0.saturating_sub(host.free.0))),
-            size(host.free),
-            size(host.swap_used),
+            host.ram.saturating_sub(host.free),
+            host.free,
+            host.swap_used,
         )
     };
     format!(
-        "{}{}ended   {}, {} footprint\n",
+        "{}{}ended   {}, {bytes} footprint\n",
         line("before", before),
         line("after", after),
         show::processes(count),
-        size(bytes),
     )
 }
