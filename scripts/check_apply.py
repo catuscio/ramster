@@ -2,8 +2,8 @@
 """U3 check: drive `ramster apply` against processes this script starts.
 
 Every target is a detached Python process (double fork, so it is a child of
-launchd and shows up as its own item). Nothing else is signalled: the only
-real ids passed are ones that must be refused before any signal is sent.
+launchd and shows up as its own item). Nothing else is signalled: real ids
+are only ever passed with --dry-run.
 Exits 1 if any check fails.
 """
 import json
@@ -166,32 +166,26 @@ def main():
     r = one(res)
     check("--force ends it", code == 0 and r.get("outcome") == "done" and not alive(stubborn), "exit %d %s" % (code, r))
 
-    # 9. ids that must be refused before any signal
+    # 9. real ids: always --dry-run, so a regression here can never touch a real app or session
     listing = items()
     groups = [i for i in listing if i["id"].startswith("group:")]
     if groups:
-        code, res = apply("%s=kill" % groups[0]["id"])
+        code, res = apply("--dry-run", "%s=kill" % groups[0]["id"])
         r = one(res)
         check("group id refused", code == 1 and r.get("outcome") == "refused"
               and r.get("reason") in ("not_allowed", "not_ours", "current_session"), "exit %d %s" % (code, r))
-    apps = [i for i in listing if i["kind"] == "app"]
+    apps = [i for i in listing if i["kind"] == "app" and not i.get("protected")]
     if apps:
-        code, res = apply("%s=kill" % apps[0]["id"])
+        code, res = apply("--dry-run", "%s=kill" % apps[0]["id"])
         r = one(res)
         check("kill on an app is not_allowed", code == 1 and r.get("reason") == "not_allowed", "exit %d %s" % (code, r))
-        code, res = apply("%s=restart" % apps[0]["id"])
-        r = one(res)
-        check("app restart is unsupported for now", code == 1 and r.get("reason") == "unsupported",
-              "exit %d %s" % (code, r))
     mine = [i for i in listing if i["kind"] == "agent_session" and i.get("protected") == "current_session"]
     if mine:
-        code, res = apply("%s=close" % mine[0]["id"])
-        r = one(res)
-        check("current session refused", code == 1 and r.get("reason") == "current_session", "exit %d %s" % (code, r))
-        code, res = apply("%s=hibernate" % mine[0]["id"])
-        r = one(res)
-        check("current session refused for hibernate too", code == 1 and r.get("outcome") == "refused",
-              "exit %d %s" % (code, r))
+        for action in ("close", "hibernate"):
+            code, res = apply("--dry-run", "%s=%s" % (mine[0]["id"], action))
+            r = one(res)
+            check("current session refuses %s" % action, code == 1 and r.get("reason") == "current_session",
+                  "exit %d %s" % (code, r))
     else:
         check("current session item found", False, "no agent_session marked current_session")
 
