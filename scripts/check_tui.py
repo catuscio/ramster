@@ -4,6 +4,10 @@
 Targets are detached Python processes this script starts, found in the TUI by
 a unique token on their command line. The only real row touched is the current
 session's, which must refuse any change. Exits 1 if any check fails.
+
+The TUI runs every chosen row when `y` is pressed, including rows the rules
+preselected. So every run here uses a config whose rules match nothing, and
+the script refuses to open the TUI if anything is preselected anyway.
 """
 import fcntl
 import json
@@ -15,6 +19,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import uuid
@@ -23,6 +28,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target", "release", "ramster")
 FAILS = []
 STARTED = []
+NEUTRAL = """daemon_max_cpu_pct = 0.0
+dev_server_min_age_hours = 1000000
+agent_idle_days = 1000000
+messenger_min_gb = 1000000.0
+messengers = []
+keep = []
+clean = []
+"""
+CONFIG_DIR = tempfile.mkdtemp(prefix="ramster-check-tui-")
+with open(os.path.join(CONFIG_DIR, "config.toml"), "w") as fh:
+    fh.write(NEUTRAL)
+ENV = dict(os.environ, TERM="xterm-256color", RAMSTER_CONFIG=os.path.join(CONFIG_DIR, "config.toml"))
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-B]|\x1b[=>78]")
 LEAVE_ALT_SCREEN = b"\x1b[?1049l"
 
@@ -59,7 +76,7 @@ def alive(pid):
 
 def listed(pid):
     for _ in range(20):
-        out = subprocess.run([BIN, "list", "--json"], capture_output=True, text=True).stdout
+        out = subprocess.run([BIN, "list", "--json"], capture_output=True, text=True, env=ENV).stdout
         if any(i["id"].startswith("tree:%d@" % pid) for i in json.loads(out)["items"]):
             return True
         time.sleep(0.25)
@@ -70,7 +87,7 @@ def drive(keys, rows=45, cols=150, limit=30):
     """Run the TUI in a pty, send `keys` (bytes, pause) in order, return (exit code, output)."""
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve(BIN, [BIN], dict(os.environ, TERM="xterm-256color"))
+        os.execve(BIN, [BIN], ENV)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     out = b""
     deadline = time.time() + limit
@@ -120,6 +137,14 @@ def after_tui(out):
 
 
 def main():
+    listing = subprocess.run([BIN, "list", "--json"], capture_output=True, text=True, env=ENV)
+    chosen = [i["id"] for i in json.loads(listing.stdout)["items"] if i["preselected"] != "keep"] \
+        if listing.returncode == 0 else ["list failed: %s" % listing.stderr.strip()[:80]]
+    check("nothing is preselected under the neutral config", not chosen, str(chosen[:5]))
+    if chosen:
+        print("refusing to drive the TUI: pressing y would run rows this script did not choose")
+        return
+
     # 1. filter to a test process, select it, confirm, and it ends
     token = "ramster-check-" + uuid.uuid4().hex[:10]
     target = orphan(token)
@@ -159,7 +184,7 @@ def main():
     check("its outcome line is printed", "tree:%d@" % target in after_tui(out))
 
     # 4. the current session's row refuses every change
-    items = json.loads(subprocess.run([BIN, "list", "--json"], capture_output=True, text=True).stdout)["items"]
+    items = json.loads(subprocess.run([BIN, "list", "--json"], capture_output=True, text=True, env=ENV).stdout)["items"]
     mine = [i for i in items if i["kind"] == "agent_session" and i.get("protected") == "current_session"]
     if mine:
         root = int(re.match(r"tree:(\d+)@", mine[0]["id"]).group(1))
@@ -172,8 +197,8 @@ def main():
         check("current session item found", False)
 
     # 5. not a terminal: same sections as `list`
-    piped = subprocess.run([BIN], capture_output=True, text=True).stdout
-    plain = subprocess.run([BIN, "list"], capture_output=True, text=True).stdout
+    piped = subprocess.run([BIN], capture_output=True, text=True, env=ENV).stdout
+    plain = subprocess.run([BIN, "list"], capture_output=True, text=True, env=ENV).stdout
     heads = lambda t: [re.sub(r"[\d.]+[KMG]?", "#", l) for l in t.splitlines() if l and not l.startswith(" ")][:8]
     check("piped output is the list", piped.startswith("RAM ") and heads(piped)[1:] == heads(plain)[1:],
           "%s" % heads(piped)[:3])
@@ -188,5 +213,7 @@ if __name__ == "__main__":
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        os.remove(os.path.join(CONFIG_DIR, "config.toml"))
+        os.rmdir(CONFIG_DIR)
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")
     sys.exit(1 if FAILS else 0)
