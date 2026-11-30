@@ -10,7 +10,7 @@ use crate::tab::Tab;
 
 use super::columns::{self, Cell, Placed, Row, clip, place, slot};
 use super::panel::{self, hint, rounded};
-use super::state::{By, CHROME, Line, Mode, SMALL, State, offered, split};
+use super::state::{By, CHROME, Line, Mode, Reboot, SMALL, State, offered, split};
 use super::theme::{Ram, Theme};
 
 /// Below this width the columns no longer fit.
@@ -281,6 +281,7 @@ fn row(state: &State, theme: Theme, frame: &mut Frame, area: Rect, item: &Item, 
         (None, Some(Pin::Keep)) => Some(("  keep always", false)),
         (None, Some(Pin::Clean)) => Some(("  clean always", false)),
         (None, None) if closed => Some(("  app not running", false)),
+        (None, None) if item.launchd_job.is_some() => Some(("  launchd job", false)),
         (None, None) => None,
     };
     let row = Row {
@@ -313,10 +314,10 @@ fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let height = (pending.len() as u16).saturating_add(4).min(area.height);
     let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
     frame.render_widget(Clear, popup);
-    let question = if state.restart {
-        " Run these, then restart? "
-    } else {
-        " Run these? "
+    let question = match state.reboot {
+        Some(Reboot::Restart) => " Run these, then restart? ",
+        Some(Reboot::DryRun) => " Dry run: print what these would do? ",
+        None => " Run these? ",
     };
     let block = rounded(theme).title(Text::styled(question, theme.label()));
     let inner = block.inner(popup);
@@ -388,13 +389,17 @@ fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
         .fold((0, Bytes(0)), |(n, b), &(count, bytes)| {
             (n + count, b + bytes)
         });
-    let total = match (state.restart, pending.is_empty()) {
-        (true, true) => " Cleans nothing, then restarts this Mac".to_owned(),
-        (true, false) => format!(
-            " Releases about {bytes} from {}, then restarts this Mac",
-            show::processes(procs)
-        ),
-        (false, _) => format!(" Releases about {bytes} from {}", show::processes(procs)),
+    let releases = format!("about {bytes} from {}", show::processes(procs));
+    let total = match (state.reboot, pending.is_empty()) {
+        (Some(Reboot::Restart), true) => " Cleans nothing, then restarts this Mac".to_owned(),
+        (Some(Reboot::Restart), false) => format!(" Releases {releases}, then restarts this Mac"),
+        (Some(Reboot::DryRun), true) => {
+            " Dry run: would clean nothing and restart; does neither".to_owned()
+        }
+        (Some(Reboot::DryRun), false) => {
+            format!(" Dry run: would release {releases} and restart; does neither")
+        }
+        (None, _) => format!(" Releases {releases}"),
     };
     let line = Rect {
         y: y + 1,
@@ -419,12 +424,19 @@ fn status_line(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let text = match state.mode {
         Mode::Filter => format!(" /{}", state.filter),
         _ if !state.filter.is_empty() => format!(" filter: {}  (esc clears)", state.filter),
-        _ if state.restart => {
-            let text = " A restart follows: enter runs the choices, then restarts this Mac";
+        _ => {
+            let text = match state.reboot {
+                Some(Reboot::Restart) => {
+                    " A restart follows: enter runs the choices, then restarts this Mac"
+                }
+                Some(Reboot::DryRun) => {
+                    " Dry run: nothing will be cleaned or restarted; enter prints the plan"
+                }
+                None => return,
+            };
             frame.render_widget(Text::styled(text, theme.alert()), area);
             return;
         }
-        _ => return,
     };
     let width = Span::raw(&text).width() as u16;
     frame.render_widget(Text::raw(text), area);
@@ -437,9 +449,16 @@ fn status_line(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
 /// least come last.
 fn keys(state: &State) -> Vec<(&'static str, &'static str)> {
     match state.mode {
-        Mode::Confirm if state.restart => {
+        Mode::Confirm if state.reboot == Some(Reboot::Restart) => {
             vec![
                 ("y/enter", "run and restart"),
+                ("n/esc", "back"),
+                ("q", "quit"),
+            ]
+        }
+        Mode::Confirm if state.reboot == Some(Reboot::DryRun) => {
+            vec![
+                ("y/enter", "print the dry run"),
                 ("n/esc", "back"),
                 ("q", "quit"),
             ]
@@ -507,7 +526,7 @@ mod tests {
 
     use super::super::fixture::{chars, key, rules, size, state, tall};
     use super::super::panel::CHART_TITLE;
-    use super::super::state::{CHROME, Event, Mode, State, update};
+    use super::super::state::{CHROME, Event, Mode, Reboot, State, update};
     use super::super::theme::{Colors, Theme};
     use super::view;
 
@@ -879,7 +898,7 @@ mod tests {
     #[test]
     fn before_a_restart_the_screen_says_one_follows() {
         let mut s = tall();
-        s.restart = true;
+        s.reboot = Some(Reboot::Restart);
         let lines = screen(&draw(&s, 100, 30));
         find(
             &lines,
@@ -898,6 +917,45 @@ mod tests {
             &lines,
             " Releases about 350M from 2 processes, then restarts this Mac",
         );
+    }
+
+    /// `ramster reboot --dry-run` on a terminal: every line that would speak
+    /// of a restart says instead that this is a dry run and that nothing is
+    /// cleaned or restarted.
+    #[test]
+    fn a_dry_run_says_so_and_that_nothing_is_cleaned_or_restarted() {
+        let mut s = tall();
+        s.reboot = Some(Reboot::DryRun);
+        let restart = [
+            "A restart follows",
+            "then restarts this Mac",
+            "then restart?",
+            "run and restart",
+        ];
+        let lines = screen(&draw(&s, 100, 30));
+        find(
+            &lines,
+            " Dry run: nothing will be cleaned or restarted; enter prints the plan",
+        );
+        absent(&lines, &restart);
+        send(&mut s, key(KeyCode::Enter));
+        let lines = screen(&draw(&s, 100, 30));
+        find(&lines, "╭ Dry run: print what these would do? ─");
+        find(
+            &lines,
+            " Dry run: would clean nothing and restart; does neither",
+        );
+        find(&lines, "y/enter print the dry run");
+        absent(&lines, &restart);
+        send(&mut s, key(KeyCode::Esc));
+        choose(&mut s, &tree(200), 1);
+        send(&mut s, key(KeyCode::Enter));
+        let lines = screen(&draw(&s, 100, 30));
+        find(
+            &lines,
+            " Dry run: would release about 350M from 2 processes and restart; does neither",
+        );
+        absent(&lines, &restart);
     }
 
     #[test]
@@ -977,6 +1035,39 @@ mod tests {
         let lines = screen(&draw(&s, 100, 30));
         let (_, server) = find(&lines, "web  server.js");
         assert!(!server.contains("always"), "C took it off: {server}");
+    }
+
+    #[test]
+    fn a_launchd_job_row_says_so_unless_a_list_has_it() {
+        let mut machine = procs();
+        let web = machine.iter_mut().find(|p| p.pid.0 == 200).unwrap();
+        web.own.as_mut().unwrap().launchd = Some("com.example.web".into());
+        let (snapshot, inventory) = listing(machine);
+        let mut s = State::new(
+            snapshot.clone(),
+            inventory.clone(),
+            rules(&[]),
+            size(CHROME + 40),
+        );
+        send(&mut s, key(KeyCode::Char('2')));
+        let lines = screen(&draw(&s, 100, 30));
+        let (_, server) = find(&lines, "web  server.js");
+        assert!(
+            inside(server).starts_with("[         ] web  server.js  launchd job"),
+            "{server}"
+        );
+        let (_, worker) = find(&lines, "worker --queue mail");
+        assert!(!worker.contains("launchd"), "{worker}");
+
+        let pinned = rules(&[(&server_key(), Pin::Clean)]);
+        let mut s = State::new(snapshot, inventory, pinned, size(CHROME + 40));
+        send(&mut s, key(KeyCode::Char('2')));
+        let lines = screen(&draw(&s, 100, 30));
+        let (_, server) = find(&lines, "web  server.js");
+        assert!(
+            inside(server).starts_with("[kill     ] web  server.js  clean always"),
+            "the list a person wrote says why it is chosen: {server}"
+        );
     }
 
     #[test]

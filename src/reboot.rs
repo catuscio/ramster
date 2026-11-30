@@ -28,9 +28,9 @@ use crate::{history, show, sys, tui};
 pub const USAGE: &str = "ramster reboot [--dry-run] [--yes] [--force] [<id>=<action> ...]";
 /// Seconds the person has to cancel.
 pub const COUNTDOWN: u64 = 10;
-/// How long a restart gets to end this process before an app is taken to
-/// have stopped it.
-const BLOCKED_AFTER: Duration = Duration::from_secs(60);
+/// How long a restart gets to end this process before it says the Mac has
+/// not restarted yet.
+pub const STILL_UP_AFTER: Duration = Duration::from_secs(60);
 const CMUX_CALL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, PartialEq)]
@@ -66,6 +66,40 @@ impl Args {
             return Err(format!("{} is named more than once", twice.id));
         }
         Ok(parsed)
+    }
+}
+
+/// How a reboot goes, from its command line and whether it runs on a
+/// terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Choose in the list and count down on the terminal.
+    Interactive,
+    /// `--yes`: the rules and the requests given choose, and a system alert
+    /// counts down; its timeout restarts.
+    ByRules,
+    /// No terminal and no `--yes`: nobody said yes, so nothing runs.
+    Refused,
+}
+
+/// The one place that decides the mode. `--yes` chooses by the rules on a
+/// terminal or not; without it only a terminal can choose. `--dry-run`
+/// changes nothing here, so a dry run takes the path the same line would
+/// take for real.
+fn mode(args: &Args, terminal: bool) -> Mode {
+    match (args.yes, terminal) {
+        (true, _) => Mode::ByRules,
+        (false, true) => Mode::Interactive,
+        (false, false) => Mode::Refused,
+    }
+}
+
+/// Why a line without a terminal and without `--yes` is refused.
+fn refusal(dry_run: bool) -> &'static str {
+    if dry_run {
+        "not on a terminal (stdin and stdout), and a restart from a script or an agent needs --yes; a dry run here previews what --yes would do, so pass --dry-run --yes. Nothing was done."
+    } else {
+        "not on a terminal (stdin and stdout), and a restart from a script or an agent needs --yes. Nothing was done."
     }
 }
 
@@ -170,8 +204,8 @@ fn count(n: usize, what: &str) -> String {
     }
 }
 
-/// The alert's text, for a person who did not start the reboot on a
-/// terminal they are watching.
+/// The alert's text, for a person who may not be watching the terminal the
+/// reboot started on, if it had one.
 fn alert_text(cleaning: usize, state: &State) -> String {
     let back = brought_back(state);
     let back = if back.is_empty() {
@@ -180,7 +214,7 @@ fn alert_text(cleaning: usize, state: &State) -> String {
         back.join("; ")
     };
     format!(
-        "ramster reboot was run without a terminal to count down in. Before the restart it cleans {}. After you log in again it brings back {back}. Press Cancel to stop now: nothing has changed yet.",
+        "ramster reboot --yes chose by the rules, so it counts down here. Before the restart it cleans {}. After you log in again it brings back {back}. Press Cancel to stop now: nothing has changed yet.",
         count(cleaning, "item")
     )
 }
@@ -281,14 +315,19 @@ fn abandon(paths: &Paths, agent: &Path, state: &State) {
 
 /// `ramster reboot`. `rules` come from `config`, the state goes in `dir`,
 /// and the launch agent in the `LaunchAgents` folder `agents`. Exits 2 on a
-/// bad argument, 1 when it does not restart, and does not exit when the
-/// restart happens.
+/// bad argument or without a terminal and `--yes`, 1 when it does not
+/// restart, and does not exit when the restart happens.
 pub fn run(args: &[&str], rules: Rules, config: &Path, dir: &Path, agents: &Path) -> ExitCode {
     let args = match Args::parse(args) {
         Ok(args) => args,
         Err(why) => return help::bad(Command::Reboot, &why),
     };
-    let interactive = !args.yes && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let interactive = match mode(&args, terminal) {
+        Mode::Refused => return help::bad(Command::Reboot, refusal(args.dry_run)),
+        Mode::Interactive => true,
+        Mode::ByRules => false,
+    };
     if interactive && !args.requests.is_empty() {
         return help::bad(
             Command::Reboot,
@@ -297,7 +336,12 @@ pub fn run(args: &[&str], rules: Rules, config: &Path, dir: &Path, agents: &Path
     }
     let history = history::path(dir);
     let picked = if interactive {
-        match tui::choose(rules.clone(), config, &history, true) {
+        let then = if args.dry_run {
+            tui::Reboot::DryRun
+        } else {
+            tui::Reboot::Restart
+        };
+        match tui::choose(rules.clone(), config, &history, Some(then)) {
             Ok(Some(requests)) => Some(requests),
             Ok(None) => {
                 println!("quit: nothing was cleaned and no restart was asked for");
@@ -444,21 +488,33 @@ pub fn run(args: &[&str], rules: Rules, config: &Path, dir: &Path, agents: &Path
         return ExitCode::FAILURE;
     }
     println!(
-        "Asked macOS to restart. If an app stops it, ramster says so within {}s.",
-        BLOCKED_AFTER.as_secs()
+        "Asked macOS to restart. If the Mac still runs in {}s, ramster says which apps are left.",
+        STILL_UP_AFTER.as_secs()
     );
     let _ = io::stdout().flush();
-    thread::sleep(BLOCKED_AFTER);
+    thread::sleep(STILL_UP_AFTER);
 
-    abandon(&paths, &agent, &state);
-    let text = format!(
-        "The Mac did not restart within {}s: an app stopped it, as one with unsaved work does. Still running: {}. Answer or quit them, then run ramster reboot again.",
-        BLOCKED_AFTER.as_secs(),
-        running_apps().join(", ")
-    );
+    // The restart may still come, as apps take their time to quit, so the
+    // restore stays scheduled; `ramster restore` decides from the state and
+    // the boot time whether it acts, waits or retires.
+    let text = still_up(&running_apps());
     eprintln!("ramster reboot: {text}");
-    let _ = sys::notice("RAMster did not restart the Mac", &text);
+    let _ = sys::notice("RAMster: the Mac has not restarted yet", &text);
     ExitCode::FAILURE
+}
+
+/// What a reboot says when the Mac still runs a while after the restart was
+/// asked for, with `apps` the apps still running.
+fn still_up(apps: &[String]) -> String {
+    let apps = if apps.is_empty() {
+        "no apps".to_owned()
+    } else {
+        apps.join(", ")
+    };
+    format!(
+        "macOS has not restarted after {}s. Still running: {apps}. The restore stays scheduled and runs only after an actual restart within a day; `ramster restore --cancel` calls it off.",
+        STILL_UP_AFTER.as_secs()
+    )
 }
 
 #[cfg(test)]
@@ -475,7 +531,7 @@ mod tests {
     use crate::rules::{Pin, Rules, preselect};
     use crate::units::DAY;
 
-    use super::{Args, alert_text, busy, choices, summary};
+    use super::{Args, Mode, alert_text, busy, choices, mode, refusal, still_up, summary};
 
     #[test]
     fn reboot_takes_its_flags_anywhere_and_requests_once_each() {
@@ -498,6 +554,41 @@ mod tests {
         ] {
             assert!(Args::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// Every mix of --yes, --dry-run and a terminal: --yes always chooses by
+    /// the rules, a terminal without it chooses in the list, and neither is
+    /// refused, a dry run too, so a script or an agent never restarts the
+    /// Mac without --yes.
+    #[test]
+    fn without_a_terminal_only_yes_goes_on_and_a_dry_run_is_no_exception() {
+        for (line, terminal, want) in [
+            (&[][..], true, Mode::Interactive),
+            (&["--dry-run"], true, Mode::Interactive),
+            (&["--yes"], true, Mode::ByRules),
+            (&["--dry-run", "--yes"], true, Mode::ByRules),
+            (&[], false, Mode::Refused),
+            (&["--dry-run"], false, Mode::Refused),
+            (&["--yes"], false, Mode::ByRules),
+            (&["--yes", "--dry-run"], false, Mode::ByRules),
+        ] {
+            let args = Args::parse(line).unwrap();
+            assert_eq!(mode(&args, terminal), want, "{line:?} terminal {terminal}");
+        }
+        assert!(refusal(false).contains("needs --yes"));
+        assert!(
+            refusal(true).contains("--dry-run --yes"),
+            "a dry run is told the line that previews"
+        );
+    }
+
+    #[test]
+    fn a_mac_still_up_after_the_request_is_told_to_the_person_and_the_restore_stays() {
+        assert_eq!(
+            still_up(&["Notes".into(), "Chat".into()]),
+            "macOS has not restarted after 60s. Still running: Notes, Chat. The restore stays scheduled and runs only after an actual restart within a day; `ramster restore --cancel` calls it off."
+        );
+        assert!(still_up(&[]).contains("Still running: no apps."));
     }
 
     fn tree_id(pid: i32, start: u64) -> ItemId {
@@ -613,7 +704,7 @@ After you log in again, ramster restore brings back:
         );
         assert_eq!(
             alert_text(1, &empty),
-            "ramster reboot was run without a terminal to count down in. Before the restart it cleans 1 item. After you log in again it brings back nothing. Press Cancel to stop now: nothing has changed yet."
+            "ramster reboot --yes chose by the rules, so it counts down here. Before the restart it cleans 1 item. After you log in again it brings back nothing. Press Cancel to stop now: nothing has changed yet."
         );
     }
 }

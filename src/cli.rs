@@ -310,7 +310,8 @@ fn header(inv: &Inventory) -> String {
 
 /// One line per item: footprint, the action the rules preselect when it is
 /// not keep, id, what matters for its kind, title (app and system ids
-/// already carry it), and a marker on what runs this command.
+/// already carry it), and a marker on what runs this command or on a
+/// launchd job.
 fn row(item: &Item) -> String {
     let (head, tail) = TITLE;
     let title = fit(&item.title, head, tail);
@@ -336,6 +337,7 @@ fn row(item: &Item) -> String {
     };
     let current = match item.protected {
         Some(Protected::CurrentSession) => "  <- current session",
+        _ if item.launchd_job.is_some() => "  launchd job",
         _ => "",
     };
     format!(
@@ -349,12 +351,27 @@ fn row(item: &Item) -> String {
 mod tests {
     use std::time::Duration;
 
-    use crate::fixture::{inventory, procs, snapshot};
+    use crate::fixture::{inventory, procs, snapshot, tree};
     use crate::model::{Bytes, ItemKey, Leak};
     use crate::rules::Pin;
     use crate::units::{GIB, MB};
 
-    use super::{ApplyArgs, RuleArgs, header};
+    use super::{ApplyArgs, RuleArgs, header, row};
+
+    #[test]
+    fn a_launchd_job_row_ends_with_a_note_and_a_left_behind_server_does_not() {
+        let mut machine = procs();
+        let web = machine.iter_mut().find(|p| p.pid.0 == 200).unwrap();
+        web.own.as_mut().unwrap().launchd = Some("com.example.web".into());
+        let inventory = inventory(&snapshot(machine));
+        let line = |pid| row(inventory.items.iter().find(|i| i.id == tree(pid)).unwrap());
+        assert!(
+            line(200).ends_with("node ~/web/server.js  launchd job"),
+            "{}",
+            line(200)
+        );
+        assert!(!line(460).contains("launchd job"), "{}", line(460));
+    }
 
     #[test]
     fn the_header_says_ram_wired_the_leak_when_there_is_one_and_swap() {

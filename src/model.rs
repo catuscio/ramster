@@ -90,11 +90,17 @@ pub struct OwnProc {
     pub listen_ports: Vec<u16>,
     /// The cmux tab the process was started in, if any.
     pub cmux: Option<CmuxTab>,
+    /// The label of the launchd job the process runs in, from the
+    /// `XPC_SERVICE_NAME` launchd puts in a job's environment. `None` for
+    /// what an app or a terminal started, and when the environment cannot be
+    /// read.
+    pub launchd: Option<String>,
 }
 
 /// A cmux terminal tab: the `CMUX_SURFACE_ID` and `CMUX_WORKSPACE_ID` cmux
 /// puts in the environment of what it runs, read from the environment the
-/// process started with. The only variables ramster reads from there.
+/// process started with. With `XPC_SERVICE_NAME`, the only variables ramster
+/// reads from there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CmuxTab {
     pub surface: String,
@@ -502,6 +508,10 @@ pub struct Item {
     /// The cmux tab an agent session runs in; `None` for one outside cmux
     /// and for every other kind.
     pub cmux: Option<CmuxTab>,
+    /// The label of the launchd job a process tree's root runs in. launchd
+    /// starts it and stops it, so no threshold cleans it up and a reboot
+    /// does not start it again. `None` for anything else, buckets included.
+    pub launchd_job: Option<String>,
 }
 
 /// The summed footprint of `items`.

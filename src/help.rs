@@ -291,34 +291,37 @@ fn reboot(usage: &str) -> String {
 usage: {usage}
 
 On a terminal you choose in the list, then a {secs}s countdown runs; any key
-cancels. With --yes, or without a terminal, it takes what the rules preselect
-with the requests given, and counts down in a system alert. Then it cleans,
-leaves a launch agent that runs `ramster restore` once, and restarts.
+cancels. With --yes the rules and the requests given choose, and a system
+alert counts down; its timeout restarts. A script or an agent, with no
+terminal on stdin and stdout, needs --yes: without it reboot refuses and
+exits 2, a dry run too, which then previews with --dry-run --yes. Then it
+cleans, leaves a launch agent that runs `ramster restore` once, and restarts.
+The busy check never stops for a Codex session: it has no busy state to read.
 
 options:
-  --dry-run   print the choices, the restore state and the launch agent, and
-              stop: nothing is cleaned, written or restarted (default: off)
-  --yes       skip the list and choose as without a terminal (default: off)
+  --dry-run   print the plan and stop: nothing is cleaned, written or restarted
+  --yes       choose by the rules, not in the list (default: off)
   --force     restart even while other agent sessions are busy (default: off)
   -h, --help  print this help
 
-arguments, with --yes or without a terminal (each overrides the rules):
+arguments, with --yes (each overrides the rules):
 {IDS}
 
 actions each kind of item takes (what each does: `ramster apply --help`):
 {kinds}
 exit codes:
   0  a dry run printed, or you quit the list; nothing changed
-  1  no restart: cancelled, sessions busy, or a step failed, as it says
-  2  a bad argument, or a config file or state folder it cannot use
+  1  no restart yet: cancelled, sessions busy, a step failed, or the Mac still
+     up {still}s on (the restore stays scheduled: `ramster restore --help`)
+  2  a bad argument, no terminal and no --yes, or an unusable config or state
   On a restart it does not exit.
 
 examples:
   ramster reboot --dry-run --yes
-  ramster reboot
   ramster reboot --yes --force tree:4242@1733000000=hibernate
 ",
         secs = reboot::COUNTDOWN,
+        still = reboot::STILL_UP_AFTER.as_secs(),
         kinds = kinds(),
     )
 }
@@ -333,21 +336,26 @@ The launch agent `ramster reboot` leaves runs this after the next login. It
 opens cmux, which resumes its own sessions, reopens the apps, starts the dev
 servers in new cmux workspaces, writes a report, and removes the launch agent.
 It acts once, on a state written before the latest restart and within a day.
+A state from this boot waits for a restart and keeps the launch agent; one
+that ran, was called off or is a day old only removes the launch agent.
 
 options:
-  --dry-run       print what it would bring back; change nothing (default: off)
+  --dry-run       print what it would do; change nothing (default: off)
+  --cancel        call off the scheduled restore: mark a pending state
+                  abandoned and remove the launch agent (default: off)
   --state <file>  restore this file, and write the report next to it
                   (default: restore.json in the state folder)
   -h, --help      print this help
 
 exit codes:
-  0  restored, or nothing to restore, as it says
-  1  the state file cannot be read
+  0  restored, called off, or nothing to do, as it says
+  1  the state file cannot be read, or a file could not be changed
   2  a bad argument or a state folder it cannot use; nothing was done
 
 examples:
   ramster restore --dry-run
   ramster restore --dry-run --state ./restore.json
+  ramster restore --cancel
 "
     )
 }

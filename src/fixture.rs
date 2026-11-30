@@ -36,6 +36,8 @@ pub struct Spec {
     readable: bool,
     /// The cmux tab's surface and workspace.
     cmux: Option<(&'static str, &'static str)>,
+    /// The launchd job's label.
+    launchd: Option<&'static str>,
 }
 
 /// A process of ours started at `start(pid)`, 10M, with no tty, folder or
@@ -54,6 +56,7 @@ pub fn spec(pid: i32, ppid: i32, path: &'static str, args: &'static [&'static st
         mb: 10,
         readable: true,
         cmux: None,
+        launchd: None,
     }
 }
 
@@ -88,6 +91,14 @@ impl Spec {
     pub fn cmux(self, surface: &'static str, workspace: &'static str) -> Self {
         Spec {
             cmux: Some((surface, workspace)),
+            ..self
+        }
+    }
+
+    /// Started by launchd as the job `label`.
+    pub fn launchd(self, label: &'static str) -> Self {
+        Spec {
+            launchd: Some(label),
             ..self
         }
     }
@@ -135,6 +146,7 @@ impl From<Spec> for Proc {
                     surface: surface.into(),
                     workspace: workspace.into(),
                 }),
+                launchd: s.launchd.map(Into::into),
             }),
         }
     }
@@ -331,5 +343,6 @@ pub fn item(id: ItemId, kind: Kind) -> Item {
         agent: None,
         app: None,
         cmux: None,
+        launchd_job: None,
     }
 }

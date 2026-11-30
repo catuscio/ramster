@@ -28,6 +28,16 @@ const CHART_MAX: u16 = 20;
 /// Below this width the panel is left out.
 const PANEL_MIN_WIDTH: u16 = 60;
 
+/// What follows a confirmation when `ramster reboot` opens the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reboot {
+    /// The choices run, then the Mac restarts.
+    Restart,
+    /// `--dry-run`: nothing is cleaned or restarted; reboot prints what
+    /// would be.
+    DryRun,
+}
+
 /// How a terminal's rows go to the list and to the panel under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Split {
@@ -96,9 +106,9 @@ pub struct State {
     /// confirmation opens and again on each refresh while it is open; empty
     /// while it is closed.
     pub pending: Vec<Pending>,
-    /// A restart follows a confirmation, as `ramster reboot` opens the
-    /// list; it confirms even with nothing chosen.
-    pub restart: bool,
+    /// Set when `ramster reboot` opens the list: what follows a
+    /// confirmation, which then goes ahead even with nothing chosen.
+    pub reboot: Option<Reboot>,
 }
 
 /// Where one list stands.
@@ -301,7 +311,7 @@ impl State {
             samples: Vec::new(),
             size,
             pending: Vec::new(),
-            restart: false,
+            reboot: None,
         };
         state.choices = state.chosen_again();
         state.tab = Tab::ALL
@@ -690,12 +700,12 @@ impl State {
     }
 
     /// Restores what every event must leave true: confirming needs a choice
-    /// unless a restart follows, and in every list of `views()` the cursor is on a shown selectable row
+    /// unless a reboot opened the list, and in every list of `views()` the cursor is on a shown selectable row
     /// (the one at or after its line in `before` when its own row went away),
     /// and the cursor's line, with its section header and column titles when
     /// it is the first row, is on screen.
     fn settle(&mut self, before: &[(View, usize)]) {
-        if self.mode == Mode::Confirm && self.chosen().is_empty() && !self.restart {
+        if self.mode == Mode::Confirm && self.chosen().is_empty() && self.reboot.is_none() {
             self.mode = Mode::Browse;
         }
         for view in self.views() {
@@ -757,7 +767,7 @@ mod tests {
     use ratatui::layout::Size;
 
     use super::{
-        By, CHROME, Choice, Effect, Event, Line, Mode, PREVIEW, Split, State, split, update,
+        By, CHROME, Choice, Effect, Event, Line, Mode, PREVIEW, Reboot, Split, State, split, update,
     };
 
     fn send(state: &mut State, events: impl IntoIterator<Item = Event>) -> Vec<Effect> {
@@ -1561,15 +1571,17 @@ mod tests {
 
     #[test]
     fn before_a_restart_the_confirmation_opens_with_nothing_chosen_and_runs_nothing() {
-        let mut s = tall();
-        s.restart = true;
-        assert_eq!(press(&mut s, &[KeyCode::Enter]), [Effect::None]);
-        assert_eq!(s.mode, Mode::Confirm);
-        assert!(s.pending.is_empty());
-        assert_eq!(
-            press(&mut s, &[KeyCode::Char('y')]),
-            [Effect::Run(Vec::new())]
-        );
+        for reboot in [Reboot::Restart, Reboot::DryRun] {
+            let mut s = tall();
+            s.reboot = Some(reboot);
+            assert_eq!(press(&mut s, &[KeyCode::Enter]), [Effect::None]);
+            assert_eq!(s.mode, Mode::Confirm, "{reboot:?}");
+            assert!(s.pending.is_empty());
+            assert_eq!(
+                press(&mut s, &[KeyCode::Char('y')]),
+                [Effect::Run(Vec::new())]
+            );
+        }
     }
 
     #[test]

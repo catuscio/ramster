@@ -73,8 +73,8 @@ impl Rules {
 
 /// Sets every item's `preselected`. The first that applies wins: a
 /// protected item keeps, then the keep list, the clean list, and the
-/// thresholds. What they pick must be something `act` runs on the item;
-/// otherwise the item keeps.
+/// thresholds, which pass over a launchd job. What they pick must be
+/// something `act` runs on the item; otherwise the item keeps.
 pub fn preselect(items: &mut [Item], rules: &Rules) {
     for item in items {
         item.preselected = wanted(item, rules)
@@ -96,6 +96,9 @@ fn wanted(item: &Item, rules: &Rules) -> &'static [Action] {
         None => {}
     }
     let over = match item.kind {
+        // A launchd job has no terminal by design, and launchd starts and
+        // stops it: what these thresholds look for is a process left behind.
+        Kind::Daemon | Kind::DevServer if item.launchd_job.is_some() => false,
         Kind::Daemon => item
             .cpu_pct
             .is_some_and(|cpu| f64::from(cpu) < rules.daemon_max_cpu_pct),
@@ -461,6 +464,40 @@ mod tests {
                 let action = picked(past.clone(), &rules);
                 assert!(kind.actions().contains(&action), "{kind:?} {action:?}");
             }
+        }
+    }
+
+    /// A launchd job has no terminal by design: the dev server and daemon
+    /// thresholds pass over it, while the lists a person writes still apply.
+    #[test]
+    fn a_launchd_job_is_not_cleaned_by_a_threshold_but_the_clean_list_still_can() {
+        let job = |item: Item| Item {
+            launchd_job: Some("com.example.job".into()),
+            ..item
+        };
+        let eager = Rules {
+            daemon_max_cpu_pct: f64::INFINITY,
+            dev_server_min_age_hours: 0,
+            ..Rules::default()
+        };
+        let server = server(30 * DAY, None);
+        let idle = daemon(Some(0.0));
+        for rules in [Rules::default(), eager.clone()] {
+            assert_eq!(picked(server.clone(), &rules), Action::Kill, "not a job");
+            assert_eq!(picked(idle.clone(), &rules), Action::Kill, "not a job");
+            assert_eq!(picked(job(server.clone()), &rules), Action::Keep);
+            assert_eq!(picked(job(idle.clone()), &rules), Action::Keep);
+        }
+        for item in [job(server), job(idle)] {
+            assert_eq!(
+                picked(item.clone(), &with_pin(&item, Pin::Clean)),
+                Action::Kill,
+                "a person put it on the clean list"
+            );
+            assert_eq!(
+                picked(item.clone(), &with_pin(&item, Pin::Keep)),
+                Action::Keep
+            );
         }
     }
 

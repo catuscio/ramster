@@ -204,7 +204,11 @@ impl OwnReader {
     fn read(&mut self, k: &KinfoProc) -> Option<OwnProc> {
         let pid = k.p_pid;
         let usage = rusage(pid)?;
-        let Procargs { args, cmux } = self.procargs_of(pid);
+        let Procargs {
+            args,
+            cmux,
+            launchd,
+        } = self.procargs_of(pid);
         Some(OwnProc {
             start: start(k),
             tty: (k.e_tdev != NODEV)
@@ -216,6 +220,7 @@ impl OwnReader {
             cpu_time_ns: self.mach_to_ns(usage.ri_user_time + usage.ri_system_time),
             listen_ports: listen_ports(pid),
             cmux,
+            launchd,
         })
     }
 
@@ -272,6 +277,8 @@ struct Procargs {
     /// From the two cmux variables of the environment, when both are set.
     /// The rest of the environment can hold secrets and is never read.
     cmux: Option<CmuxTab>,
+    /// From `XPC_SERVICE_NAME`, when it holds a launchd job's label.
+    launchd: Option<String>,
 }
 
 fn rusage(pid: c_int) -> Option<libc::rusage_info_v2> {
@@ -322,17 +329,22 @@ fn parse_procargs(buf: &[u8]) -> Procargs {
     let mut args = Vec::new();
     while args.len() < argc {
         let Some(end) = rest.iter().position(|&b| b == 0) else {
-            return Procargs { args, cmux: None };
+            return Procargs {
+                args,
+                ..Procargs::default()
+            };
         };
         args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
         rest = &rest[end + 1..];
     }
-    let (mut surface, mut workspace) = (None, None);
+    let (mut surface, mut workspace, mut service) = (None, None, None);
     for entry in rest.split(|&b| b == 0).take_while(|e| !e.is_empty()) {
         if let Some(value) = entry.strip_prefix(b"CMUX_SURFACE_ID=") {
             surface = Some(value);
         } else if let Some(value) = entry.strip_prefix(b"CMUX_WORKSPACE_ID=") {
             workspace = Some(value);
+        } else if let Some(value) = entry.strip_prefix(b"XPC_SERVICE_NAME=") {
+            service = Some(value);
         }
     }
     let text = |value: &[u8]| String::from_utf8_lossy(value).into_owned();
@@ -343,7 +355,19 @@ fn parse_procargs(buf: &[u8]) -> Procargs {
         }),
         _ => None,
     };
-    Procargs { args, cmux }
+    Procargs {
+        args,
+        cmux,
+        launchd: service.filter(|s| is_job_label(s)).map(text),
+    }
+}
+
+/// Whether an `XPC_SERVICE_NAME` value is a launchd job's label. launchd
+/// sets it to the label in the environment of the job it starts. What
+/// LaunchServices opens, and what that starts, has `application.` and the
+/// bundle id instead; a shell in a terminal has `0`.
+fn is_job_label(value: &[u8]) -> bool {
+    !value.is_empty() && value != b"0" && !value.starts_with(b"application.")
 }
 
 fn listen_ports(pid: c_int) -> Vec<u16> {
@@ -511,6 +535,46 @@ mod tests {
             .cmux,
             None,
             "the second argument is not the environment"
+        );
+    }
+
+    /// launchd puts a job's label in `XPC_SERVICE_NAME`; what an app or a
+    /// terminal starts carries `application.<bundle id>...` or `0`, and is
+    /// no job. The values here are made up.
+    #[test]
+    fn a_launchd_job_carries_its_label_and_what_an_app_or_a_terminal_started_does_not() {
+        let job = |env: &[u8]| {
+            let mut raw = b"/bin/x\0\0x\0".to_vec();
+            raw.extend_from_slice(env);
+            parse_procargs(&buf(1, &raw)).launchd
+        };
+        assert_eq!(
+            job(b"PATH=/bin\0XPC_SERVICE_NAME=com.example.server\0HOME=/x\0"),
+            Some("com.example.server".into())
+        );
+        for (env, why) in [
+            (&b"XPC_SERVICE_NAME=0\0"[..], "a shell in a terminal"),
+            (
+                b"XPC_SERVICE_NAME=application.com.example.App.1.2\0",
+                "what an app started",
+            ),
+            (b"XPC_SERVICE_NAME=\0", "empty"),
+            (b"PATH=/bin\0", "not set"),
+            (
+                b"PATH=/bin\0\0XPC_SERVICE_NAME=com.example.server\0",
+                "past the end of the environment",
+            ),
+        ] {
+            assert_eq!(job(env), None, "{why}");
+        }
+        let both = parse_procargs(&buf(
+            1,
+            b"/bin/x\0\0x\0CMUX_SURFACE_ID=S\0XPC_SERVICE_NAME=com.example.server\0CMUX_WORKSPACE_ID=W\0",
+        ));
+        assert_eq!(both.launchd.as_deref(), Some("com.example.server"));
+        assert!(
+            both.cmux.is_some(),
+            "read side by side with the cmux variables"
         );
     }
 }

@@ -24,7 +24,7 @@ use crate::{file, sys};
 
 /// The launch agent's label, and its file's name before `.plist`.
 pub const LABEL: &str = "ramster.restore";
-pub const USAGE: &str = "ramster restore [--dry-run] [--state <file>]";
+pub const USAGE: &str = "ramster restore [--dry-run] [--cancel] [--state <file>]";
 /// How long cmux gets to take commands once restore opens it.
 const CMUX_START: Duration = Duration::from_secs(60);
 /// How long cmux gets to answer one call.
@@ -117,8 +117,9 @@ pub struct Cleaned {
 
 /// The state of the machine `inventory` describes, built from `snapshot`,
 /// before `cleaning` runs: every app and dev server it does not end comes
-/// back, and so does every session cmux will not resume, except one whose
-/// tab `cleaning` closes. `unresumed` is what the export at `export` lists.
+/// back, except a launchd job, which launchd starts again, and so does every
+/// session cmux will not resume, except one whose tab `cleaning` closes.
+/// `unresumed` is what the export at `export` lists.
 pub fn record(
     inventory: &Inventory,
     snapshot: &Snapshot,
@@ -141,6 +142,7 @@ pub fn record(
     let servers = items
         .iter()
         .filter(|i| i.kind == Kind::DevServer && action(&i.id) != Action::Kill)
+        .filter(|i| i.launchd_job.is_none())
         .map(|i| Server {
             title: title::title(i, snapshot).into_owned(),
             cwd: i.cwd.clone(),
@@ -291,14 +293,27 @@ impl fmt::Display for Idle {
     }
 }
 
+impl Idle {
+    /// Whether the state can never come due, so the launch agent that runs
+    /// restore at each login has nothing left to do. A state from this boot
+    /// still can, after a restart; one missing or unreadable says nothing.
+    pub fn retires_agent(&self) -> bool {
+        match self {
+            Idle::Done | Idle::Abandoned | Idle::Stale => true,
+            Idle::SameBoot | Idle::Missing(_) | Idle::Unreadable(_) => false,
+        }
+    }
+}
+
 /// Whether restore acts on `state` on a machine booted at `boot`, at `now`:
-/// only once, after a restart that followed the state, and within a day.
+/// only once, after a restart that followed the state, and within a day. A
+/// day-old state is stale whether or not the Mac restarted since.
 pub fn due(state: &State, boot: u64, now: u64) -> Result<(), Idle> {
     match state.status {
         Status::Done => Err(Idle::Done),
         Status::Abandoned => Err(Idle::Abandoned),
-        Status::Pending if boot <= state.written_at => Err(Idle::SameBoot),
         Status::Pending if now.saturating_sub(state.written_at) >= DAY => Err(Idle::Stale),
+        Status::Pending if boot <= state.written_at => Err(Idle::SameBoot),
         Status::Pending => Ok(()),
     }
 }
@@ -602,7 +617,8 @@ pub fn notice(steps: &[Step], report: &Path) -> (String, String) {
 /// Restores the state at `paths.state` when it is `due` on a machine booted
 /// at `boot`, at `now`: brings back what it lists, writes the report, posts
 /// the notice, marks the state done and removes the launch agent at
-/// `agent`. Otherwise does nothing and says why.
+/// `agent`. Otherwise brings nothing back and says why, and removes the
+/// launch agent when the state can never come due.
 pub fn restore_at(
     paths: &Paths,
     agent: &Path,
@@ -611,8 +627,44 @@ pub fn restore_at(
     machine: &mut impl Machine,
 ) -> Result<Vec<Step>, Idle> {
     let state = read(paths)?;
-    due(&state, boot, now)?;
+    if let Err(idle) = due(&state, boot, now) {
+        if idle.retires_agent() {
+            let _ = machine.remove_agent(agent);
+        }
+        return Err(idle);
+    }
     Ok(restore(state, paths, agent, machine))
+}
+
+/// Calls off the restore the state at `paths.state` schedules: marks a
+/// pending state abandoned, then removes the launch agent at `agent`
+/// whatever the state says or whether marking it worked, so a run stopped
+/// halfway is finished by the next. `Ok(None)` when it called off a pending
+/// state, `Ok(Some(why))` when there was none to call off; an error names a
+/// file it could not change.
+pub fn cancel(
+    paths: &Paths,
+    agent: &Path,
+    machine: &mut impl Machine,
+) -> Result<Option<Idle>, String> {
+    let found = match read(paths) {
+        Ok(state) => match state.status {
+            Status::Pending => {
+                let abandoned = State {
+                    status: Status::Abandoned,
+                    ..state
+                };
+                machine.save_state(&paths.state, &abandoned).map(|()| None)
+            }
+            Status::Done => Ok(Some(Idle::Done)),
+            Status::Abandoned => Ok(Some(Idle::Abandoned)),
+        },
+        Err(idle) => Ok(Some(idle)),
+    };
+    let removed = machine.remove_agent(agent);
+    let found = found?;
+    removed?;
+    Ok(found)
 }
 
 /// The state at `paths.state`.
@@ -769,6 +821,8 @@ impl Machine for DryRun {
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
     dry_run: bool,
+    /// Call the scheduled restore off instead of running it.
+    cancel: bool,
     state: Option<PathBuf>,
 }
 
@@ -776,12 +830,14 @@ impl Args {
     fn parse(args: &[&str]) -> Result<Args, String> {
         let mut parsed = Args {
             dry_run: false,
+            cancel: false,
             state: None,
         };
         let mut args = args.iter();
         while let Some(&arg) = args.next() {
             match arg {
                 "--dry-run" => parsed.dry_run = true,
+                "--cancel" => parsed.cancel = true,
                 "--state" => {
                     let path = args.next().ok_or("--state needs a file")?;
                     parsed.state = Some(PathBuf::from(path));
@@ -794,9 +850,10 @@ impl Args {
 }
 
 /// `ramster restore`: restores the state in `dir`, or the file `--state`
-/// names, whose folder then also gets the report. `agents` is the
-/// `LaunchAgents` folder. Exits 0 when it restored or had nothing to do, 1
-/// when the state cannot be read, and 2 on a bad argument.
+/// names, whose folder then also gets the report; with `--cancel`, calls it
+/// off. `agents` is the `LaunchAgents` folder. Exits 0 when it restored,
+/// called off or had nothing to do, 1 when the state cannot be read or a
+/// file cannot be changed, and 2 on a bad argument.
 pub fn run(args: &[&str], dir: &Path, agents: &Path) -> ExitCode {
     let args = match Args::parse(args) {
         Ok(args) => args,
@@ -810,18 +867,27 @@ pub fn run(args: &[&str], dir: &Path, agents: &Path) -> ExitCode {
         None => Paths::in_dir(dir),
     };
     let agent = agent_path(agents);
+    if args.cancel {
+        return if args.dry_run {
+            let mut dry = DryRun::default();
+            let cancelled = cancel(&paths, &agent, &mut dry);
+            say_cancelled(&dry.said, cancelled, &paths, true)
+        } else {
+            let cancelled = cancel(&paths, &agent, &mut Real);
+            say_cancelled(&[], cancelled, &paths, false)
+        };
+    }
     let snapshot = sys::snapshot();
     let (boot, now) = (snapshot.host.boot_time, snapshot.taken_at_ms / 1000);
     let (restored, said) = if args.dry_run {
         let mut dry = DryRun::default();
-        let restored = read(&paths).map(|state| {
-            if let Err(idle) = due(&state, boot, now) {
-                dry.said.push(format!(
-                    "a real restore now would do nothing, since {idle}; once it is due it would:"
-                ));
-            }
-            restore(state, &paths, &agent, &mut dry)
-        });
+        let mut restored = restore_at(&paths, &agent, boot, now, &mut dry);
+        if let (Err(idle @ Idle::SameBoot), Ok(state)) = (&restored, read(&paths)) {
+            dry.said.push(format!(
+                "a real restore now would do nothing, since {idle}; after a restart within a day it would:"
+            ));
+            restored = Ok(restore(state, &paths, &agent, &mut dry));
+        }
         (restored, dry.said)
     } else {
         (restore_at(&paths, &agent, boot, now, &mut Real), Vec::new())
@@ -850,9 +916,80 @@ pub fn run(args: &[&str], dir: &Path, agents: &Path) -> ExitCode {
             eprintln!("ramster restore: {idle}");
             ExitCode::FAILURE
         }
+        Err(idle) if idle.retires_agent() && args.dry_run => {
+            let _ = writeln!(
+                out,
+                "nothing to restore: {idle}, so a real restore only removes the launch agent"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(idle) if idle.retires_agent() && agent.exists() => {
+            eprintln!(
+                "ramster restore: nothing to restore: {idle}, but the launch agent {} could not be removed",
+                agent.display()
+            );
+            ExitCode::FAILURE
+        }
+        Err(idle) if idle.retires_agent() => {
+            let _ = writeln!(out, "nothing to restore: {idle}; the launch agent is gone");
+            ExitCode::SUCCESS
+        }
+        Err(idle @ Idle::SameBoot) => {
+            let _ = writeln!(
+                out,
+                "nothing to restore yet: {idle}; the launch agent stays for the first login after a restart within a day"
+            );
+            ExitCode::SUCCESS
+        }
         Err(idle) => {
             let _ = writeln!(out, "nothing to restore: {idle}");
             ExitCode::SUCCESS
+        }
+    }
+}
+
+/// Prints what `--cancel` did, or with `dry_run` would do: the lines the
+/// machine `said`, then the outcome. Exits 1 when a file could not be
+/// changed or the state cannot be read.
+fn say_cancelled(
+    said: &[String],
+    cancelled: Result<Option<Idle>, String>,
+    paths: &Paths,
+    dry_run: bool,
+) -> ExitCode {
+    let mut out = io::stdout().lock();
+    for line in said {
+        let _ = writeln!(out, "{line}");
+    }
+    let agent_goes = if dry_run {
+        "a real run removes the launch agent"
+    } else {
+        "the launch agent is gone"
+    };
+    let path = paths.state.display();
+    match cancelled {
+        Ok(None) if dry_run => {
+            let _ = writeln!(out, "would call off the restore {path} schedules");
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            let _ = writeln!(
+                out,
+                "called off the restore {path} schedules: it is marked abandoned and the launch agent is gone"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Some(idle @ Idle::Unreadable(_))) => {
+            eprintln!("ramster restore: {idle}; {agent_goes}, and the state is left as it is");
+            ExitCode::FAILURE
+        }
+        Ok(Some(idle)) => {
+            let _ = writeln!(out, "nothing to call off: {idle}; {agent_goes}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("ramster restore: --cancel could not change {why}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -871,8 +1008,8 @@ mod tests {
 
     use super::{
         Args, Back, Cleaned, Idle, Machine, Paths, Running, Server, State, Status, Step, Unresumed,
-        agent_path, bring_back, due, install_agent, load, notice, parse_export, plist, record,
-        remove_agent, report, restore_at, save,
+        agent_path, bring_back, cancel, due, install_agent, load, notice, parse_export, plist,
+        record, remove_agent, report, restore_at, save,
     };
 
     /// A fresh folder for one test, removed when dropped.
@@ -1072,6 +1209,24 @@ mod tests {
         assert_eq!(back, state, "the state reads back as written");
     }
 
+    #[test]
+    fn a_launchd_job_is_not_recorded_to_start_again() {
+        let (snapshot, mut inventory) = machine();
+        let api = inventory
+            .items
+            .iter_mut()
+            .find(|i| i.id == tree(210))
+            .unwrap();
+        api.launchd_job = Some("com.example.api".into());
+        let state = record(&inventory, &snapshot, &[], None, None, Vec::new());
+        let titles: Vec<&str> = state.servers.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["web  server.js"],
+            "launchd starts the job 210 itself"
+        );
+    }
+
     fn pending(written_at: u64) -> State {
         State {
             written_at,
@@ -1110,6 +1265,11 @@ mod tests {
             due(&pending(at), boot, at + DAY),
             Err(Idle::Stale),
             "a day old"
+        );
+        assert_eq!(
+            due(&pending(at), at - HOUR, at + DAY),
+            Err(Idle::Stale),
+            "a day old with no restart since: it can never come due"
         );
         assert_eq!(due(&pending(at), boot, at + DAY - 1), Ok(()));
         assert_eq!(
@@ -1431,42 +1591,218 @@ Cleaned before the restart, so not brought back (1):
             restore_at(&paths, &agent, boot, boot + 120, &mut again),
             Err(Idle::Done)
         );
-        assert!(again.calls.is_empty(), "{:?}", again.calls);
+        assert_eq!(
+            again.calls,
+            ["remove agent"],
+            "only the launch agent goes again, gone already"
+        );
+        assert!(!agent.exists());
         assert_eq!(fs::read_to_string(&paths.report).unwrap(), report);
     }
 
+    /// Every branch of what restore does with the state it finds, on a
+    /// state written at `NOW`: whether it acts, and whether the launch agent
+    /// is still there after. Only a state that can never come due takes the
+    /// agent away without acting; one from this boot keeps it for the login
+    /// after a restart.
     #[test]
-    fn a_state_not_due_is_left_as_it_is_and_nothing_is_done() {
-        let scratch = Scratch::new("not-due");
+    fn restore_removes_the_launch_agent_exactly_when_the_state_can_never_come_due() {
+        let restarted = NOW + 300;
+        let same_boot = NOW - DAY;
+        let with = |status| State { status, ..full() };
+        let cases = [
+            (
+                "pending, restarted since, an hour on",
+                Some(full()),
+                restarted,
+                NOW + HOUR,
+                Ok(()),
+                false,
+            ),
+            (
+                "pending, no restart since",
+                Some(full()),
+                same_boot,
+                NOW + 60,
+                Err(Idle::SameBoot),
+                true,
+            ),
+            (
+                "pending, booted as it was written",
+                Some(full()),
+                NOW,
+                NOW + 60,
+                Err(Idle::SameBoot),
+                true,
+            ),
+            (
+                "pending, restarted since, a day on",
+                Some(full()),
+                restarted,
+                NOW + DAY,
+                Err(Idle::Stale),
+                false,
+            ),
+            (
+                "pending, no restart, a day on",
+                Some(full()),
+                same_boot,
+                NOW + DAY,
+                Err(Idle::Stale),
+                false,
+            ),
+            (
+                "done",
+                Some(with(Status::Done)),
+                restarted,
+                NOW + HOUR,
+                Err(Idle::Done),
+                false,
+            ),
+            (
+                "abandoned",
+                Some(with(Status::Abandoned)),
+                restarted,
+                NOW + HOUR,
+                Err(Idle::Abandoned),
+                false,
+            ),
+            (
+                "abandoned, no restart since",
+                Some(with(Status::Abandoned)),
+                same_boot,
+                NOW + 60,
+                Err(Idle::Abandoned),
+                false,
+            ),
+            (
+                "missing",
+                None,
+                restarted,
+                NOW + HOUR,
+                Err(Idle::Missing(PathBuf::new())),
+                true,
+            ),
+        ];
+        for (name, state, boot, now, want, agent_stays) in cases {
+            let scratch = Scratch::new("branch");
+            let paths = Paths::in_dir(&scratch.0);
+            let agent = agent_path(&scratch.0.join("LaunchAgents"));
+            install_agent(&agent, "<plist/>").unwrap();
+            if let Some(state) = &state {
+                save(&paths.state, state).unwrap();
+            }
+            let before = fs::read(&paths.state).ok();
+            let mut machine = Recorder::default();
+            let got = restore_at(&paths, &agent, boot, now, &mut machine).map(drop);
+            let want = match want {
+                Err(Idle::Missing(_)) => Err(Idle::Missing(paths.state.clone())),
+                want => want,
+            };
+            assert_eq!(got, want, "{name}");
+            assert_eq!(agent.exists(), agent_stays, "{name}: the launch agent");
+            if got.is_err() {
+                assert_eq!(fs::read(&paths.state).ok(), before, "{name}: the state");
+                assert!(!paths.report.exists(), "{name}: no report");
+                let only_removal = machine.calls.iter().all(|c| c == "remove agent");
+                assert!(only_removal, "{name}: {:?}", machine.calls);
+            }
+        }
+
+        let scratch = Scratch::new("unreadable");
         let paths = Paths::in_dir(&scratch.0);
         let agent = agent_path(&scratch.0);
-        let mut machine = Recorder::default();
-        assert_eq!(
-            restore_at(&paths, &agent, NOW, NOW, &mut machine),
-            Err(Idle::Missing(paths.state.clone()))
-        );
-        save(&paths.state, &full()).unwrap();
         install_agent(&agent, "<plist/>").unwrap();
-        let before = fs::read(&paths.state).unwrap();
-        for (boot, now, idle) in [
-            (NOW - DAY, NOW + 60, Idle::SameBoot),
-            (NOW + 60, NOW + 2 * DAY, Idle::Stale),
-        ] {
-            assert_eq!(
-                restore_at(&paths, &agent, boot, now, &mut machine),
-                Err(idle)
-            );
-        }
         fs::write(&paths.state, "{not json").unwrap();
+        let mut machine = Recorder::default();
         assert!(matches!(
             restore_at(&paths, &agent, NOW + 60, NOW + 120, &mut machine),
             Err(Idle::Unreadable(_))
         ));
         assert!(machine.calls.is_empty(), "{:?}", machine.calls);
-        assert!(agent.exists());
-        assert!(!paths.report.exists());
+        assert!(agent.exists(), "a state it cannot read says nothing");
+    }
+
+    #[test]
+    fn cancel_marks_a_pending_state_abandoned_and_takes_the_launch_agent_away() {
+        let scratch = Scratch::new("cancel");
+        let paths = Paths::in_dir(&scratch.0);
+        let agent = agent_path(&scratch.0.join("LaunchAgents"));
         save(&paths.state, &full()).unwrap();
-        assert_eq!(fs::read(&paths.state).unwrap(), before);
+        install_agent(&agent, "<plist/>").unwrap();
+        let before = fs::read(&paths.state).unwrap();
+
+        let mut dry = super::DryRun::default();
+        assert_eq!(cancel(&paths, &agent, &mut dry), Ok(None));
+        assert_eq!(
+            fs::read(&paths.state).unwrap(),
+            before,
+            "a dry run writes nothing"
+        );
+        assert!(agent.exists(), "and removes nothing");
+        assert_eq!(
+            dry.said,
+            [
+                format!("would mark {} as abandoned", paths.state.display()),
+                format!(
+                    "would remove the launch agent {}, if it is there",
+                    agent.display()
+                ),
+            ]
+        );
+
+        let mut machine = Recorder::default();
+        assert_eq!(cancel(&paths, &agent, &mut machine), Ok(None));
+        assert_eq!(
+            load(&paths.state).unwrap().unwrap(),
+            State {
+                status: Status::Abandoned,
+                ..full()
+            }
+        );
+        assert!(!agent.exists());
+        let boot = NOW + 300;
+        assert_eq!(
+            restore_at(&paths, &agent, boot, boot + 60, &mut Recorder::default()),
+            Err(Idle::Abandoned),
+            "a restart after it brings nothing back"
+        );
+
+        install_agent(&agent, "<plist/>").unwrap();
+        assert_eq!(
+            cancel(&paths, &agent, &mut Recorder::default()),
+            Ok(Some(Idle::Abandoned)),
+            "twice: nothing left to call off, and the agent still goes"
+        );
+        assert!(!agent.exists());
+        fs::remove_file(&paths.state).unwrap();
+        install_agent(&agent, "<plist/>").unwrap();
+        assert_eq!(
+            cancel(&paths, &agent, &mut Recorder::default()),
+            Ok(Some(Idle::Missing(paths.state.clone())))
+        );
+        assert!(!agent.exists(), "with no state, the agent goes too");
+    }
+
+    #[test]
+    fn a_new_reboot_replaces_an_earlier_pending_state() {
+        let scratch = Scratch::new("replace");
+        let paths = Paths::in_dir(&scratch.0);
+        let agent = agent_path(&scratch.0);
+        save(&paths.state, &full()).unwrap();
+        let later = State {
+            written_at: NOW + HOUR,
+            apps: vec![PathBuf::from("/A/Later.app")],
+            servers: Vec::new(),
+            unresumed: Vec::new(),
+            cmux: None,
+            ..full()
+        };
+        save(&paths.state, &later).unwrap();
+        let boot = NOW + 2 * HOUR;
+        let steps = restore_at(&paths, &agent, boot, boot + 60, &mut Recorder::default()).unwrap();
+        let what: Vec<&str> = steps.iter().map(|s| s.what.as_str()).collect();
+        assert_eq!(what, ["app Later"], "only what the later reboot recorded");
     }
 
     #[test]
@@ -1573,18 +1909,28 @@ Cleaned before the restart, so not brought back (1):
     }
 
     #[test]
-    fn restore_takes_dry_run_and_a_state_file() {
+    fn restore_takes_dry_run_cancel_and_a_state_file() {
         assert_eq!(
             Args::parse(&["--dry-run", "--state", "/t/s.json"]),
             Ok(Args {
                 dry_run: true,
+                cancel: false,
                 state: Some("/t/s.json".into()),
+            })
+        );
+        assert_eq!(
+            Args::parse(&["--cancel", "--dry-run"]),
+            Ok(Args {
+                dry_run: true,
+                cancel: true,
+                state: None,
             })
         );
         assert_eq!(
             Args::parse(&[]),
             Ok(Args {
                 dry_run: false,
+                cancel: false,
                 state: None,
             })
         );

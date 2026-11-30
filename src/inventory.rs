@@ -461,6 +461,7 @@ impl Ctx<'_> {
             agent,
             app: None,
             cmux: own.cmux.clone().filter(|_| kind == Kind::AgentSession),
+            launchd_job: own.launchd.clone(),
         })
     }
 
@@ -539,6 +540,7 @@ impl Ctx<'_> {
             agent: None,
             app,
             cmux: None,
+            launchd_job: None,
         }
     }
 
@@ -1031,6 +1033,38 @@ mod tests {
             json["cmux"],
             serde_json::json!({"surface": "S-801", "workspace": "W-1"})
         );
+    }
+
+    /// A server a launchd job runs, here through a shell, is a launchd job
+    /// by its root's label; a server left behind by its terminal is not,
+    /// nor is any bucket.
+    #[test]
+    fn a_tree_whose_root_runs_in_a_launchd_job_carries_its_label() {
+        let mut procs = procs();
+        procs.extend(
+            [
+                spec(820, 1, "/bin/zsh", &["/bin/zsh", "-c", "serve"]).launchd("com.example.serve"),
+                spec(821, 820, "/usr/bin/python3", &["python3", "serve.py"])
+                    .cwd("/home/u/srv")
+                    .ports(&[5050])
+                    .launchd("com.example.serve"),
+            ]
+            .map(Proc::from),
+        );
+        let inv = fixture::inventory(&snapshot(procs));
+        let job = item(&inv, &tree(821).to_string());
+        assert_eq!(job.kind, Kind::DevServer);
+        assert_eq!(job.launchd_job.as_deref(), Some("com.example.serve"));
+        let orphan = item(&inv, &tree(200).to_string());
+        assert_eq!(
+            (orphan.kind, orphan.tty.as_deref()),
+            (Kind::DevServer, None)
+        );
+        assert_eq!(orphan.launchd_job, None, "no terminal, and no job either");
+        let json = |id: &str| serde_json::to_value(item(&inv, id)).unwrap()["launchd_job"].clone();
+        assert_eq!(json(&tree(821).to_string()), "com.example.serve");
+        assert_eq!(json(&tree(200).to_string()), serde_json::Value::Null);
+        assert_eq!(json("app:Chat"), serde_json::Value::Null);
     }
 
     #[test]
