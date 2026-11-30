@@ -1,0 +1,863 @@
+use std::collections::HashMap;
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::act::{self, Decision, Refusal, Request};
+use crate::model::{Action, Bytes, Inventory, Item, ItemId, Kind, Snapshot};
+
+use super::title::title;
+
+/// Rows under this footprint wait behind a `... N more` line.
+pub const SMALL: Bytes = Bytes(50 << 20);
+/// Terminal lines that are not the list: the RAM line and a blank line above
+/// it, the status and key lines below.
+pub const CHROME: u16 = 4;
+
+/// Everything the screen shows. Only `update` changes it.
+pub struct State {
+    /// What `inventory` was built from; `plan` reads both.
+    pub snapshot: Snapshot,
+    pub inventory: Inventory,
+    /// One choice per item, always one of `offered(item)`.
+    pub choices: HashMap<ItemId, Action>,
+    /// A selectable row in `lines()`, or `None` when none is shown.
+    pub cursor: Option<ItemId>,
+    pub filter: String,
+    pub mode: Mode,
+    /// Whether rows under `SMALL` are shown without a filter.
+    pub show_small: bool,
+    /// List lines the terminal has room for.
+    pub height: usize,
+    /// The first list line on screen.
+    pub scroll: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Browse,
+    /// Typed text goes into the filter.
+    Filter,
+    /// Asking to run the choices; only while some choice is not keep.
+    Confirm,
+}
+
+pub enum Event {
+    Key(KeyEvent),
+    Refresh(Snapshot, Inventory),
+    Resize { rows: u16 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    /// Take a new snapshot now.
+    Refresh,
+    /// Leave without doing anything.
+    Quit,
+    /// Leave and run these through `act`.
+    Run(Vec<Request>),
+}
+
+/// One line of the list.
+pub enum Line<'a> {
+    Section {
+        kind: Kind,
+        total: Bytes,
+    },
+    Row(&'a Item),
+    /// Rows hidden for being small.
+    More {
+        count: usize,
+        total: Bytes,
+    },
+}
+
+/// What one non-keep choice would do, as `plan` decides it now.
+pub struct Pending<'a> {
+    pub item: &'a Item,
+    pub action: Action,
+    /// The number of processes it would signal and their summed footprint.
+    pub result: Result<(usize, Bytes), Refusal>,
+}
+
+/// The actions a row can take: its kind's, as far as `act` has built them. A
+/// protected row can only keep.
+pub fn offered(item: &Item) -> Vec<Action> {
+    if item.protected.is_some() {
+        return vec![Action::Keep];
+    }
+    let built = item
+        .kind
+        .actions()
+        .iter()
+        .copied()
+        .filter(|&a| act::built(a));
+    built.collect()
+}
+
+/// `wanted` if the item can take it, else its preselected action, else keep.
+fn choose(item: &Item, wanted: Option<Action>) -> Action {
+    let offered = offered(item);
+    wanted
+        .into_iter()
+        .chain([item.preselected])
+        .find(|a| offered.contains(a))
+        .unwrap_or(Action::Keep)
+}
+
+fn selectable<'a>(line: &Line<'a>) -> Option<&'a ItemId> {
+    match line {
+        Line::Row(item) if item.kind != Kind::System => Some(&item.id),
+        _ => None,
+    }
+}
+
+fn total<'a>(items: impl IntoIterator<Item = &'a Item>) -> Bytes {
+    Bytes(items.into_iter().map(|i| i.footprint.0).sum())
+}
+
+pub fn update(state: &mut State, event: Event) -> Effect {
+    let before = state.cursor_line().unwrap_or(0);
+    let effect = match event {
+        Event::Key(key) => state.key(key),
+        Event::Refresh(snapshot, inventory) => {
+            state.replace(snapshot, inventory);
+            Effect::None
+        }
+        Event::Resize { rows } => {
+            state.height = usize::from(rows.saturating_sub(CHROME));
+            Effect::None
+        }
+    };
+    state.settle(before);
+    effect
+}
+
+impl State {
+    pub fn new(snapshot: Snapshot, inventory: Inventory, rows: u16) -> Self {
+        let mut state = State {
+            snapshot,
+            inventory,
+            choices: HashMap::new(),
+            cursor: None,
+            filter: String::new(),
+            mode: Mode::Browse,
+            show_small: false,
+            height: usize::from(rows.saturating_sub(CHROME)),
+            scroll: 0,
+        };
+        state.choices = state.chosen_again();
+        state.settle(0);
+        state
+    }
+
+    pub fn choice(&self, id: &ItemId) -> Action {
+        self.choices.get(id).copied().unwrap_or(Action::Keep)
+    }
+
+    /// Sections in `Kind` order, each with its total and its rows by
+    /// footprint. A filter shows every match; without one, small rows that
+    /// keep wait behind a `More` line unless `show_small`.
+    pub fn lines(&self) -> Vec<Line<'_>> {
+        let needle = self.filter.to_lowercase();
+        let mut lines = Vec::new();
+        for items in self.inventory.items.chunk_by(|a, b| a.kind == b.kind) {
+            let shown: Vec<&Item> = items.iter().filter(|i| self.matches(i, &needle)).collect();
+            if shown.is_empty() {
+                continue;
+            }
+            lines.push(Line::Section {
+                kind: items[0].kind,
+                total: total(items),
+            });
+            let (hidden, rows): (Vec<&Item>, Vec<&Item>) =
+                shown.into_iter().partition(|i| self.hides(i));
+            lines.extend(rows.into_iter().map(Line::Row));
+            if !hidden.is_empty() {
+                lines.push(Line::More {
+                    count: hidden.len(),
+                    total: total(hidden),
+                });
+            }
+        }
+        lines
+    }
+
+    /// Every non-keep choice in list order.
+    pub fn chosen(&self) -> Vec<(&Item, Action)> {
+        self.inventory
+            .items
+            .iter()
+            .map(|item| (item, self.choice(&item.id)))
+            .filter(|&(_, action)| action != Action::Keep)
+            .collect()
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        self.chosen()
+            .into_iter()
+            .map(|(item, action)| Request {
+                id: item.id.clone(),
+                action,
+            })
+            .collect()
+    }
+
+    pub fn pending(&self) -> Vec<Pending<'_>> {
+        let decisions = act::plan(&self.inventory, &self.snapshot, &self.requests());
+        self.chosen()
+            .into_iter()
+            .zip(decisions)
+            .map(|((item, action), decision)| Pending {
+                item,
+                action,
+                result: match decision {
+                    Decision::Run { targets, .. } => {
+                        let footprint = targets
+                            .iter()
+                            .filter_map(|k| self.snapshot.procs.get(&k.pid)?.own.as_ref())
+                            .map(|own| own.footprint.0)
+                            .sum();
+                        Ok((targets.len(), Bytes(footprint)))
+                    }
+                    Decision::Refused { reason } => Err(reason),
+                },
+            })
+            .collect()
+    }
+
+    fn matches(&self, item: &Item, needle: &str) -> bool {
+        needle.is_empty()
+            || [
+                title(item, &self.snapshot).as_ref(),
+                item.title.as_str(),
+                &item.id.to_string(),
+            ]
+            .iter()
+            .any(|text| text.to_lowercase().contains(needle))
+    }
+
+    fn hides(&self, item: &Item) -> bool {
+        self.filter.is_empty()
+            && !self.show_small
+            && item.footprint < SMALL
+            && self.choice(&item.id) == Action::Keep
+    }
+
+    fn cursor_line(&self) -> Option<usize> {
+        let cursor = self.cursor.as_ref()?;
+        self.lines()
+            .iter()
+            .position(|line| selectable(line) == Some(cursor))
+    }
+
+    /// Selectable rows as (line, id), top to bottom.
+    fn rows(&self) -> Vec<(usize, ItemId)> {
+        self.lines()
+            .iter()
+            .enumerate()
+            .filter_map(|(at, line)| Some((at, selectable(line)?.clone())))
+            .collect()
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Effect {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Effect::Quit;
+        }
+        match self.mode {
+            Mode::Browse => self.browse(key.code),
+            Mode::Filter => self.type_filter(key.code),
+            Mode::Confirm => self.confirm(key.code),
+        }
+    }
+
+    fn browse(&mut self, code: KeyCode) -> Effect {
+        match code {
+            KeyCode::Char('q') => return Effect::Quit,
+            KeyCode::Esc if self.filter.is_empty() => return Effect::Quit,
+            KeyCode::Esc => self.filter.clear(),
+            KeyCode::Char('r') => return Effect::Refresh,
+            KeyCode::Char('/') => {
+                self.filter.clear();
+                self.mode = Mode::Filter;
+            }
+            KeyCode::Char('a') => self.show_small = !self.show_small,
+            KeyCode::Char(' ') => self.toggle(),
+            KeyCode::Left | KeyCode::Char('h') => self.cycle(false),
+            KeyCode::Right | KeyCode::Char('l') => self.cycle(true),
+            KeyCode::Enter => self.mode = Mode::Confirm,
+            KeyCode::Char('k') => self.navigate(KeyCode::Up),
+            KeyCode::Char('j') => self.navigate(KeyCode::Down),
+            code => self.navigate(code),
+        }
+        Effect::None
+    }
+
+    fn type_filter(&mut self, code: KeyCode) -> Effect {
+        match code {
+            KeyCode::Enter => self.mode = Mode::Browse,
+            KeyCode::Esc => {
+                self.filter.clear();
+                self.mode = Mode::Browse;
+            }
+            KeyCode::Backspace => {
+                self.filter.pop();
+            }
+            KeyCode::Char(c) => self.filter.push(c),
+            code => self.navigate(code),
+        }
+        Effect::None
+    }
+
+    fn confirm(&mut self, code: KeyCode) -> Effect {
+        match code {
+            KeyCode::Char('y') | KeyCode::Enter => Effect::Run(self.requests()),
+            KeyCode::Char('n') | KeyCode::Esc => {
+                self.mode = Mode::Browse;
+                Effect::None
+            }
+            KeyCode::Char('q') => Effect::Quit,
+            _ => Effect::None,
+        }
+    }
+
+    fn cursor_item(&self) -> Option<&Item> {
+        let cursor = self.cursor.as_ref()?;
+        self.inventory.items.iter().find(|i| &i.id == cursor)
+    }
+
+    /// Between keep and the first other action the row can take.
+    fn toggle(&mut self) {
+        let Some(item) = self.cursor_item() else {
+            return;
+        };
+        let next = if self.choice(&item.id) == Action::Keep {
+            offered(item).into_iter().find(|&a| a != Action::Keep)
+        } else {
+            Some(Action::Keep)
+        };
+        if let Some(next) = next {
+            self.choices.insert(item.id.clone(), next);
+        }
+    }
+
+    fn cycle(&mut self, forward: bool) {
+        let Some(item) = self.cursor_item() else {
+            return;
+        };
+        let offered = offered(item);
+        let at = offered
+            .iter()
+            .position(|&a| a == self.choice(&item.id))
+            .unwrap_or(0);
+        let step = if forward { 1 } else { offered.len() - 1 };
+        let next = offered[(at + step) % offered.len()];
+        self.choices.insert(item.id.clone(), next);
+    }
+
+    fn navigate(&mut self, code: KeyCode) {
+        let rows = self.rows();
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let at = rows
+            .iter()
+            .position(|(_, id)| Some(id) == self.cursor.as_ref())
+            .unwrap_or(0);
+        let line = rows[at].0;
+        let page = self.height.max(1);
+        let next = match code {
+            KeyCode::Up => at.saturating_sub(1),
+            KeyCode::Down => (at + 1).min(last),
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            KeyCode::PageUp => rows
+                .iter()
+                .position(|&(l, _)| l + page >= line)
+                .unwrap_or(0)
+                .min(at.saturating_sub(1)),
+            KeyCode::PageDown => rows
+                .iter()
+                .rposition(|&(l, _)| l <= line + page)
+                .unwrap_or(last)
+                .max((at + 1).min(last)),
+            _ => return,
+        };
+        self.cursor = Some(rows[next].1.clone());
+    }
+
+    /// Takes a new listing. A choice follows its item; a new item starts at
+    /// its preselected action, and a gone one's choice is dropped.
+    fn replace(&mut self, snapshot: Snapshot, inventory: Inventory) {
+        self.snapshot = snapshot;
+        self.inventory = inventory;
+        self.choices = self.chosen_again();
+    }
+
+    fn chosen_again(&self) -> HashMap<ItemId, Action> {
+        self.inventory
+            .items
+            .iter()
+            .map(|item| {
+                let wanted = self.choices.get(&item.id).copied();
+                (item.id.clone(), choose(item, wanted))
+            })
+            .collect()
+    }
+
+    /// Restores what every event must leave true: confirming needs a choice,
+    /// the cursor is on a shown selectable row (the one at or after line
+    /// `before` when its own row went away), and the cursor's line, with its
+    /// section header when it is the first row, is on screen.
+    fn settle(&mut self, before: usize) {
+        if self.mode == Mode::Confirm && self.chosen().is_empty() {
+            self.mode = Mode::Browse;
+        }
+        let rows = self.rows();
+        let current = rows
+            .iter()
+            .find(|(_, id)| Some(id) == self.cursor.as_ref())
+            .or_else(|| rows.iter().find(|&&(line, _)| line >= before))
+            .or(rows.last())
+            .cloned();
+        self.cursor = current.as_ref().map(|(_, id)| id.clone());
+
+        let (count, header_above) = {
+            let lines = self.lines();
+            let header = current.as_ref().is_some_and(|&(line, _)| {
+                line > 0 && matches!(lines[line - 1], Line::Section { .. })
+            });
+            (lines.len(), header)
+        };
+        let height = self.height.max(1);
+        if let Some((line, _)) = current {
+            let top = if header_above { line - 1 } else { line };
+            if top < self.scroll {
+                self.scroll = top;
+            } else if line >= self.scroll + height {
+                self.scroll = line + 1 - height;
+            }
+        }
+        self.scroll = self.scroll.min(count.saturating_sub(height));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::KeyCode;
+
+    use crate::act::{self, Request};
+    use crate::model::{Action, Bytes, ItemId, Kind, Pid};
+
+    use super::super::fixture::{
+        MB, chars, key, listing, preselect, procs, start, state, tall, tree,
+    };
+    use super::{CHROME, Effect, Event, Line, Mode, State, update};
+
+    fn send(state: &mut State, events: impl IntoIterator<Item = Event>) -> Vec<Effect> {
+        events.into_iter().map(|e| update(state, e)).collect()
+    }
+
+    fn press(state: &mut State, codes: &[KeyCode]) -> Vec<Effect> {
+        send(state, codes.iter().map(|&c| key(c)))
+    }
+
+    fn app(name: &str) -> ItemId {
+        ItemId::App(name.into())
+    }
+
+    /// Moves the cursor onto `id` with Down from the top, failing if it never gets there.
+    fn go_to(state: &mut State, id: &ItemId) {
+        press(state, &[KeyCode::Home]);
+        for _ in 0..50 {
+            if state.cursor.as_ref() == Some(id) {
+                return;
+            }
+            press(state, &[KeyCode::Down]);
+        }
+        panic!("the cursor never reached {id}");
+    }
+
+    /// The ids of the rows the list shows, top to bottom.
+    fn shown(state: &State) -> Vec<ItemId> {
+        state
+            .lines()
+            .iter()
+            .filter_map(|line| match line {
+                Line::Row(item) => Some(item.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every id the cursor visits going from Home down to End.
+    fn reachable(state: &mut State) -> Vec<ItemId> {
+        press(state, &[KeyCode::Home]);
+        let mut seen = vec![state.cursor.clone().unwrap()];
+        for _ in 0..50 {
+            press(state, &[KeyCode::Down]);
+            let at = state.cursor.clone().unwrap();
+            if seen.last() == Some(&at) {
+                break;
+            }
+            seen.push(at);
+        }
+        seen
+    }
+
+    #[test]
+    fn space_toggles_and_arrows_cycle_through_the_built_actions_only() {
+        let built = |kind: Kind| -> Vec<Action> {
+            let all = kind.actions().iter().copied();
+            all.filter(|&a| act::built(a)).collect()
+        };
+        let mut s = tall();
+        assert_eq!(s.cursor, Some(tree(300)), "starts on the largest row");
+        let session = built(Kind::AgentSession);
+        assert!(session.len() > 1 && session[0] == Action::Keep);
+        press(&mut s, &[KeyCode::Char(' ')]);
+        assert_eq!(s.choice(&tree(300)), session[1]);
+        press(&mut s, &[KeyCode::Char(' ')]);
+        assert_eq!(s.choice(&tree(300)), Action::Keep);
+        for &action in session[1..].iter().chain([&Action::Keep]) {
+            press(&mut s, &[KeyCode::Right]);
+            assert_eq!(
+                s.choice(&tree(300)),
+                action,
+                "right walks the actions and wraps"
+            );
+        }
+        press(&mut s, &[KeyCode::Left]);
+        assert_eq!(s.choice(&tree(300)), *session.last().unwrap());
+        press(&mut s, &[KeyCode::Char('l')]);
+        assert_eq!(s.choice(&tree(300)), Action::Keep);
+        press(&mut s, &[KeyCode::Char('h')]);
+        assert_eq!(s.choice(&tree(300)), *session.last().unwrap());
+
+        go_to(&mut s, &tree(200));
+        press(&mut s, &[KeyCode::Right]);
+        assert_eq!(s.choice(&tree(200)), Action::Kill);
+
+        go_to(&mut s, &app("Chat"));
+        press(&mut s, &[KeyCode::Char(' ')]);
+        let first = built(Kind::App).get(1).copied().unwrap_or(Action::Keep);
+        assert_eq!(s.choice(&app("Chat")), first, "only what act has built");
+    }
+
+    #[test]
+    fn protected_rows_keep_whatever_is_pressed() {
+        let mut s = tall();
+        for id in [tree(103), app("Term")] {
+            go_to(&mut s, &id);
+            for code in [
+                KeyCode::Char(' '),
+                KeyCode::Right,
+                KeyCode::Char('l'),
+                KeyCode::Left,
+                KeyCode::Char('h'),
+            ] {
+                press(&mut s, &[code]);
+                assert_eq!(s.choice(&id), Action::Keep, "{id} after {code:?}");
+            }
+        }
+        assert_eq!(press(&mut s, &[KeyCode::Enter]), [Effect::None]);
+        assert_eq!(s.mode, Mode::Browse, "nothing chosen, nothing to confirm");
+    }
+
+    #[test]
+    fn the_cursor_skips_system_rows_and_section_headers() {
+        let mut s = tall();
+        assert_eq!(
+            reachable(&mut s),
+            [
+                tree(300),
+                tree(103),
+                tree(200),
+                tree(400),
+                tree(460),
+                app("Chat"),
+                app("Term")
+            ]
+        );
+        assert!(shown(&s).contains(&ItemId::Group("bigagent".into())));
+        press(&mut s, &[KeyCode::Char('a')]);
+        let all = reachable(&mut s);
+        assert!(all.contains(&tree(450)) && all.contains(&app("Notes")));
+        assert!(!all.iter().any(|id| matches!(id, ItemId::Group(_))));
+    }
+
+    #[test]
+    fn small_rows_wait_behind_a_more_line_until_shown() {
+        let mut s = tall();
+        assert!(!shown(&s).contains(&tree(450)));
+        let more: Vec<(usize, Bytes)> = s
+            .lines()
+            .iter()
+            .filter_map(|line| match line {
+                Line::More { count, total } => Some((*count, *total)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            more,
+            [(1, Bytes(8 * MB)), (1, Bytes(10 * MB)), (2, Bytes(30 * MB))]
+        );
+
+        press(&mut s, &[KeyCode::Char('a')]);
+        go_to(&mut s, &tree(450));
+        press(&mut s, &[KeyCode::Char('a')]);
+        assert_eq!(
+            s.cursor,
+            Some(app("Chat")),
+            "the row below takes the cursor"
+        );
+
+        press(&mut s, &[KeyCode::Char('a')]);
+        go_to(&mut s, &tree(450));
+        press(&mut s, &[KeyCode::Char(' '), KeyCode::Char('a')]);
+        assert!(
+            shown(&s).contains(&tree(450)),
+            "a small row with an action stays"
+        );
+        assert_eq!(s.cursor, Some(tree(450)));
+    }
+
+    #[test]
+    fn a_filter_narrows_by_title_or_id_and_shows_small_matches() {
+        let mut s = tall();
+        press(&mut s, &[KeyCode::Char('/')]);
+        assert_eq!(s.mode, Mode::Filter);
+        send(&mut s, chars("GRADLEdaemon"));
+        assert_eq!(shown(&s), [tree(400)], "the shown title, any case");
+        assert_eq!(s.cursor, Some(tree(400)));
+
+        press(&mut s, &[KeyCode::Esc]);
+        assert_eq!((s.mode, s.filter.as_str()), (Mode::Browse, ""));
+        assert!(shown(&s).len() > 1);
+
+        press(&mut s, &[KeyCode::Char('/')]);
+        send(&mut s, chars("tagged-sleeper"));
+        assert_eq!(shown(&s), [tree(450)], "under 50M, still found");
+        assert_eq!(press(&mut s, &[KeyCode::Enter]), [Effect::None]);
+        assert_eq!(
+            (s.mode, s.filter.as_str()),
+            (Mode::Browse, "tagged-sleeper")
+        );
+        assert_eq!(s.cursor, Some(tree(450)));
+        press(&mut s, &[KeyCode::Char(' ')]);
+        assert_eq!(s.choice(&tree(450)), Action::Kill);
+
+        press(&mut s, &[KeyCode::Char('/')]);
+        send(&mut s, chars(&tree(460).to_string().to_uppercase()));
+        assert_eq!(shown(&s), [tree(460)], "by id");
+        assert_eq!(
+            s.choice(&tree(450)),
+            Action::Kill,
+            "choices outlive the filter"
+        );
+
+        press(&mut s, &[KeyCode::Backspace; 30]);
+        send(&mut s, chars("qj"));
+        assert_eq!(
+            (s.mode, s.filter.as_str()),
+            (Mode::Filter, "qj"),
+            "keys are text here"
+        );
+        assert!(shown(&s).is_empty());
+        assert_eq!(s.cursor, None);
+        assert_eq!(
+            press(&mut s, &[KeyCode::Enter, KeyCode::Char(' ')]),
+            [Effect::None, Effect::None]
+        );
+
+        assert_eq!(
+            press(&mut s, &[KeyCode::Esc]),
+            [Effect::None],
+            "esc clears a kept filter"
+        );
+        assert_eq!(s.filter, "");
+        assert_eq!(press(&mut s, &[KeyCode::Esc]), [Effect::Quit]);
+    }
+
+    #[test]
+    fn a_refresh_keeps_choices_and_the_cursor_and_drops_what_is_gone() {
+        let mut s = tall();
+        go_to(&mut s, &tree(200));
+        press(&mut s, &[KeyCode::Right]);
+        go_to(&mut s, &tree(460));
+        press(&mut s, &[KeyCode::Char(' ')]);
+        assert_eq!(press(&mut s, &[KeyCode::Char('r')]), [Effect::Refresh]);
+
+        let mut grown = procs();
+        grown.retain(|p| p.pid.0 != 200 && p.pid.0 != 201);
+        let worker = grown.iter_mut().find(|p| p.pid.0 == 460).unwrap();
+        worker.own.as_mut().unwrap().footprint = Bytes(900 * MB);
+        let mut newcomer = worker.clone();
+        newcomer.pid = Pid(470);
+        newcomer.own.as_mut().unwrap().start = start(470);
+        grown.push(newcomer);
+        let (snapshot, mut inventory) = listing(grown.clone());
+        for id in [tree(400), tree(460), tree(470)] {
+            preselect(&mut inventory, &id, Action::Kill);
+        }
+        preselect(&mut inventory, &tree(460), Action::Keep);
+        update(&mut s, Event::Refresh(snapshot, inventory));
+
+        assert_eq!(
+            s.cursor,
+            Some(tree(460)),
+            "followed its row to the top of its section"
+        );
+        assert_eq!(
+            s.choice(&tree(460)),
+            Action::Kill,
+            "the person's choice wins"
+        );
+        assert_eq!(
+            s.choice(&tree(400)),
+            Action::Keep,
+            "an existing row keeps its choice"
+        );
+        assert_eq!(
+            s.choice(&tree(470)),
+            Action::Kill,
+            "a new row starts preselected"
+        );
+        assert!(!s.choices.contains_key(&tree(200)));
+
+        grown.retain(|p| p.pid.0 != 460);
+        let (snapshot, inventory) = listing(grown);
+        update(&mut s, Event::Refresh(snapshot, inventory));
+        assert_eq!(s.cursor, Some(tree(470)), "the row below takes the cursor");
+        assert!(!s.choices.contains_key(&tree(460)));
+    }
+
+    #[test]
+    fn preselection_starts_rows_unless_unbuilt_or_protected() {
+        let (snapshot, mut inventory) = listing(procs());
+        preselect(&mut inventory, &tree(200), Action::Kill);
+        preselect(&mut inventory, &tree(300), Action::Hibernate);
+        preselect(&mut inventory, &tree(103), Action::Close);
+        let s = State::new(snapshot, inventory, CHROME + 40);
+        assert_eq!(s.choice(&tree(200)), Action::Kill);
+        assert_eq!(s.choice(&tree(300)), Action::Keep);
+        assert_eq!(s.choice(&tree(103)), Action::Keep);
+    }
+
+    #[test]
+    fn confirming_runs_every_choice_and_cancelling_runs_nothing() {
+        let mut s = tall();
+        go_to(&mut s, &tree(460));
+        press(&mut s, &[KeyCode::Char(' ')]);
+        go_to(&mut s, &tree(200));
+        press(&mut s, &[KeyCode::Char(' ')]);
+
+        assert_eq!(press(&mut s, &[KeyCode::Enter]), [Effect::None]);
+        assert_eq!(s.mode, Mode::Confirm);
+        let pending: Vec<(ItemId, Action, Result<(usize, Bytes), _>)> = s
+            .pending()
+            .into_iter()
+            .map(|p| (p.item.id.clone(), p.action, p.result))
+            .collect();
+        assert_eq!(
+            pending,
+            [
+                (tree(200), Action::Kill, Ok((2, Bytes(350 * MB)))),
+                (tree(460), Action::Kill, Ok((1, Bytes(70 * MB)))),
+            ]
+        );
+        assert_eq!(
+            press(&mut s, &[KeyCode::Char(' '), KeyCode::Char('j')]),
+            [Effect::None, Effect::None]
+        );
+        assert_eq!(
+            s.choice(&tree(200)),
+            Action::Kill,
+            "the list does not take keys here"
+        );
+
+        assert_eq!(press(&mut s, &[KeyCode::Char('n')]), [Effect::None]);
+        assert_eq!(s.mode, Mode::Browse);
+        press(&mut s, &[KeyCode::Enter, KeyCode::Esc]);
+        assert_eq!(s.mode, Mode::Browse);
+
+        let run = Effect::Run(vec![
+            Request {
+                id: tree(200),
+                action: Action::Kill,
+            },
+            Request {
+                id: tree(460),
+                action: Action::Kill,
+            },
+        ]);
+        assert_eq!(press(&mut s, &[KeyCode::Enter, KeyCode::Char('y')])[1], run);
+        let mut again = tall();
+        go_to(&mut again, &tree(460));
+        press(&mut again, &[KeyCode::Char(' ')]);
+        assert_eq!(
+            press(&mut again, &[KeyCode::Enter, KeyCode::Enter])[1],
+            Effect::Run(vec![Request {
+                id: tree(460),
+                action: Action::Kill,
+            }])
+        );
+        assert_eq!(press(&mut tall(), &[KeyCode::Char('q')]), [Effect::Quit]);
+        let mut quit = tall();
+        press(&mut quit, &[KeyCode::Char(' '), KeyCode::Enter]);
+        assert_eq!(press(&mut quit, &[KeyCode::Char('q')]), [Effect::Quit]);
+    }
+
+    #[test]
+    fn a_confirmation_whose_choices_vanish_falls_back_to_the_list() {
+        let mut s = tall();
+        press(&mut s, &[KeyCode::Char(' '), KeyCode::Enter]);
+        assert_eq!(s.mode, Mode::Confirm);
+        let mut gone = procs();
+        gone.retain(|p| p.pid.0 != 300);
+        let (snapshot, inventory) = listing(gone);
+        update(&mut s, Event::Refresh(snapshot, inventory));
+        assert_eq!(s.mode, Mode::Browse);
+    }
+
+    #[test]
+    fn paging_and_scrolling_keep_the_cursor_on_screen() {
+        let mut s = state(CHROME + 3);
+        let on_screen = |s: &State| {
+            let line = s
+                .lines()
+                .iter()
+                .position(|l| matches!(l, Line::Row(i) if Some(&i.id) == s.cursor.as_ref()))
+                .unwrap();
+            (s.scroll..s.scroll + s.height).contains(&line)
+        };
+        assert_eq!(s.scroll, 0);
+        press(&mut s, &[KeyCode::End]);
+        assert_eq!(s.cursor, Some(app("Term")));
+        assert!(on_screen(&s) && s.scroll > 0);
+        press(&mut s, &[KeyCode::PageUp]);
+        assert!(on_screen(&s));
+        assert_ne!(s.cursor, Some(app("Term")));
+        press(&mut s, &[KeyCode::Home]);
+        assert_eq!(
+            (s.cursor.clone(), s.scroll),
+            (Some(tree(300)), 0),
+            "its header shows too"
+        );
+        press(&mut s, &[KeyCode::PageDown]);
+        assert!(on_screen(&s));
+        assert_ne!(s.cursor, Some(tree(300)));
+        press(
+            &mut s,
+            &[KeyCode::Char('k'), KeyCode::Char('j'), KeyCode::Char('j')],
+        );
+        assert!(on_screen(&s));
+
+        update(&mut s, Event::Resize { rows: 2 });
+        assert!(on_screen(&s) || s.height == 0);
+        assert_eq!(
+            press(&mut s, &[KeyCode::PageDown, KeyCode::Down]),
+            [Effect::None, Effect::None]
+        );
+    }
+}

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::act::{self, Outcome, Request};
-use crate::model::{Action, Bytes, Inventory, Item, ItemId, Kind, Pid, Protected};
+use crate::model::{Action, Bytes, Inventory, Item, ItemId, Kind, Protected};
+use crate::show::{self, dur, section, size};
 use crate::{agents, inventory, sys};
 
 /// The two snapshots `list` compares, so CPU is a rate over this window.
@@ -135,31 +136,8 @@ struct Report<'a> {
 
 impl Report<'_> {
     fn line(&self, forced: bool) -> String {
-        let head = format!("{} {}", self.id, self.action);
-        match &self.outcome {
-            Outcome::Done { pids: ended } => format!("{head}: done, signalled {}", pids(ended)),
-            Outcome::Survived { pids: alive } if forced => {
-                format!("{head}: survived, still running {}", pids(alive))
-            }
-            Outcome::Survived { pids: alive } => format!(
-                "{head}: survived, still running {} (--force sends SIGKILL)",
-                pids(alive)
-            ),
-            Outcome::WouldRun { pids: targets } => {
-                format!("{head}: would run, signalling {}", pids(targets))
-            }
-            Outcome::Kept => format!("{head}: kept"),
-            Outcome::Refused { reason } => format!("{head}: refused, {reason}"),
-        }
+        show::outcome(self.id, self.action, &self.outcome, forced)
     }
-}
-
-fn pids(pids: &[Pid]) -> String {
-    if pids.is_empty() {
-        return "none".to_owned();
-    }
-    let pids: Vec<String> = pids.iter().map(|p| p.0.to_string()).collect();
-    pids.join(",")
 }
 
 pub fn print_json(value: &impl serde::Serialize) -> ExitCode {
@@ -181,21 +159,7 @@ fn emit(write: impl FnOnce(&mut io::StdoutLock) -> io::Result<()>) -> ExitCode {
 }
 
 fn render(inv: &Inventory) -> String {
-    let host = &inv.host;
-    let mut out = format!(
-        "RAM {:.1}/{:.0}GB  wired {:.1}",
-        gib(host.ram.0.saturating_sub(host.free.0)),
-        gib(host.ram.0),
-        gib(host.wired.0),
-    );
-    if let Some(leak) = &inv.leak {
-        let _ = write!(
-            out,
-            "  leak {:.1}GB (+{:.0}MB/day)",
-            gib(leak.bytes.0),
-            leak.bytes_per_day.0 as f64 / (1u64 << 20) as f64,
-        );
-    }
+    let mut out = show::header(inv);
     out.push('\n');
     for items in inv.items.chunk_by(|a, b| a.kind == b.kind) {
         let kind = items[0].kind;
@@ -226,17 +190,6 @@ fn render(inv: &Inventory) -> String {
         );
     }
     out
-}
-
-fn section(kind: Kind) -> &'static str {
-    match kind {
-        Kind::AgentSession => "Agent sessions",
-        Kind::DevServer => "Dev servers",
-        Kind::Daemon => "Daemons",
-        Kind::Other => "Other dev processes",
-        Kind::App => "Apps",
-        Kind::System => "System (info only)",
-    }
 }
 
 /// One line per item: footprint, id, what matters for its kind, title (app
@@ -278,28 +231,6 @@ pub fn row(item: &Item) -> String {
 
 fn total(items: &[Item]) -> Bytes {
     Bytes(items.iter().map(|i| i.footprint.0).sum())
-}
-
-fn gib(bytes: u64) -> f64 {
-    bytes as f64 / (1u64 << 30) as f64
-}
-
-fn size(bytes: Bytes) -> String {
-    if bytes.0 >= 1 << 30 {
-        format!("{:.1}G", gib(bytes.0))
-    } else {
-        format!("{:.0}M", bytes.0 as f64 / (1u64 << 20) as f64)
-    }
-}
-
-/// ram.py's `dur`.
-fn dur(secs: u64) -> String {
-    match secs {
-        0..60 => "<1m".to_owned(),
-        60..3600 => format!("{}m", secs / 60),
-        3600..86_400 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86_400),
-    }
 }
 
 fn fit(text: &str, max: usize) -> String {

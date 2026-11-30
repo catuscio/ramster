@@ -139,7 +139,7 @@ fn app_bundle(path: &str) -> Option<&str> {
         .find_map(|part| part.strip_suffix(".app").filter(|name| !name.is_empty()))
 }
 
-fn is_interpreter(name: &str) -> bool {
+pub fn is_interpreter(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     match name.strip_prefix("python") {
         Some(version) => version.chars().all(|c| c.is_ascii_digit() || c == '.'),

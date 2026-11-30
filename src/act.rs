@@ -166,21 +166,42 @@ struct Guard<'a> {
     my_uid: Option<u32>,
 }
 
+/// What carrying out an action does to an item's processes.
+#[derive(Clone, Copy)]
+enum Method {
+    Nothing,
+    /// Signal the item's tree, root first.
+    EndTree,
+}
+
+/// How each action is carried out, or `None` while it is not built. The one
+/// place that knows which actions are built: `plan` refuses the others as
+/// `unsupported`, and the TUI offers only the ones `built` accepts.
+const fn method(action: Action) -> Option<Method> {
+    match action {
+        Action::Keep => Some(Method::Nothing),
+        Action::Kill | Action::Close => Some(Method::EndTree),
+        Action::Hibernate | Action::Restart | Action::Quit => None,
+    }
+}
+
+pub const fn built(action: Action) -> bool {
+    method(action).is_some()
+}
+
 impl Guard<'_> {
+    /// Earlier arms win: `keep` holds even for a protected item, and a
+    /// protected item is refused as such before anything else.
     fn decide(&self, req: &Request) -> Result<Vec<ProcKey>, Refusal> {
         let item = self.resolve(&req.id)?;
         if !item.kind.actions().contains(&req.action) {
             return Err(Refusal::NotAllowed);
         }
-        if req.action == Action::Keep {
-            return Ok(Vec::new());
-        }
-        if let Some(p) = item.protected {
-            return Err(p.into());
-        }
-        match (req.action, &item.id) {
-            (Action::Kill | Action::Close, ItemId::Tree(root)) => self.subtree(root.pid),
-            _ => Err(Refusal::Unsupported),
+        match (method(req.action), item.protected, &item.id) {
+            (Some(Method::Nothing), _, _) => Ok(Vec::new()),
+            (_, Some(p), _) => Err(p.into()),
+            (Some(Method::EndTree), None, ItemId::Tree(root)) => self.subtree(root.pid),
+            (Some(Method::EndTree), None, _) | (None, None, _) => Err(Refusal::Unsupported),
         }
     }
 
@@ -314,7 +335,7 @@ mod tests {
         Snapshot, StartTime,
     };
 
-    use super::{Decision, Outcome, Refusal, Request, plan, preview};
+    use super::{Decision, Outcome, Refusal, Request, built, plan, preview};
 
     const T0: u64 = 1_900_000_000;
     const UID: u32 = 501;
@@ -656,6 +677,11 @@ mod tests {
                 assert_eq!(
                     decision != refused(Refusal::NotAllowed),
                     kind.actions().contains(&action),
+                    "{kind:?} {action:?}: {decision:?}"
+                );
+                assert_eq!(
+                    decision == refused(Refusal::Unsupported),
+                    kind.actions().contains(&action) && !built(action),
                     "{kind:?} {action:?}: {decision:?}"
                 );
             }
