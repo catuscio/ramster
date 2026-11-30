@@ -1,19 +1,63 @@
 use std::collections::HashMap;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Size;
 
 use crate::act::{self, Decision, Refusal, Request};
 use crate::model::{Action, Bytes, Inventory, Item, ItemId, ItemKey, Kind, Snapshot};
 use crate::rules::{self, Pin, Rules};
 use crate::title::title;
 
+use super::held::Window;
 use super::tab::Tab;
 
 /// Rows under this footprint wait behind a `... N more` line.
 pub const SMALL: Bytes = Bytes(50 << 20);
-/// Terminal lines that are not the list: the RAM line, the tab bar and a
-/// blank line under it, the status and key lines below.
-pub const CHROME: u16 = 5;
+/// Terminal lines that are neither list lines nor the panel: the RAM line,
+/// the tab bar, the list's two borders and its column titles, the status and
+/// key lines. A filter's list has no column titles of its own.
+pub const CHROME: u16 = 7;
+/// List lines the panel leaves at the least.
+const LIST_MIN: u16 = 8;
+/// The release preview's rows, with its borders.
+pub const PREVIEW: u16 = 6;
+const CHART_MIN: u16 = 8;
+const CHART_MAX: u16 = 20;
+/// Below this width the panel is left out.
+const PANEL_MIN_WIDTH: u16 = 60;
+
+/// How a terminal's rows go to the list and to the panel under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Split {
+    /// List lines, not counting the column titles a tab shows above them.
+    pub list: u16,
+    /// The release preview's rows, 0 when the panel is left out.
+    pub preview: u16,
+    /// The chart's rows, 0 when only the preview fits.
+    pub chart: u16,
+}
+
+/// The panel takes rows only while the list keeps `LIST_MIN` lines: first
+/// the preview, then a chart two fifths of what is left, and none at all
+/// when `graphs` is off or the terminal is narrow. `titles` is whether the
+/// list has a row of column titles above it.
+pub fn split(size: Size, graphs: bool, titles: bool) -> Split {
+    let lines = size.height.saturating_sub(CHROME);
+    let room = lines.saturating_sub(LIST_MIN);
+    let (preview, chart) = if !graphs || size.width < PANEL_MIN_WIDTH || room < PREVIEW {
+        (0, 0)
+    } else if room < PREVIEW + CHART_MIN {
+        (PREVIEW, 0)
+    } else {
+        let chart = ((lines - PREVIEW) * 2 / 5).clamp(CHART_MIN, CHART_MAX);
+        (PREVIEW, chart.min(room - PREVIEW))
+    };
+    Split {
+        list: lines - preview - chart + u16::from(!titles),
+        preview,
+        chart,
+    }
+}
 
 /// Everything the screen shows. Only `update` changes it.
 pub struct State {
@@ -38,8 +82,12 @@ pub struct State {
     found: Place,
     /// Whether rows under `SMALL` are shown without a filter.
     pub show_small: bool,
-    /// List lines the terminal has room for.
-    pub height: usize,
+    /// Whether the panel under the list is wanted, room allowing.
+    pub graphs: bool,
+    /// The span the panel's chart shows.
+    pub window: Window,
+    /// The terminal's size.
+    pub size: Size,
 }
 
 /// Where one list stands.
@@ -87,9 +135,7 @@ pub enum Event {
     Key(KeyEvent),
     /// A listing nothing has preselected yet.
     Refresh(Snapshot, Inventory),
-    Resize {
-        rows: u16,
-    },
+    Resize(Size),
     /// An effect could not be carried out, and why.
     Failed(String),
 }
@@ -113,6 +159,9 @@ pub enum Line<'a> {
         kind: Kind,
         total: Bytes,
     },
+    /// The column titles of a tab's rows, under each section of a filter's
+    /// list, where sections of different tabs mix.
+    Titles(Tab),
     Row(&'a Item),
     /// Rows hidden for being small.
     More {
@@ -186,8 +235,8 @@ pub fn update(state: &mut State, event: Event) -> Effect {
             state.replace(snapshot, inventory);
             Effect::None
         }
-        Event::Resize { rows } => {
-            state.height = usize::from(rows.saturating_sub(CHROME));
+        Event::Resize(size) => {
+            state.size = size;
             Effect::None
         }
         Event::Failed(why) => {
@@ -202,7 +251,7 @@ pub fn update(state: &mut State, event: Event) -> Effect {
 impl State {
     /// Preselects `inventory` by `rules` and starts every row there. Opens on
     /// the first tab with a selectable row, Sessions when none has.
-    pub fn new(snapshot: Snapshot, mut inventory: Inventory, rules: Rules, rows: u16) -> Self {
+    pub fn new(snapshot: Snapshot, mut inventory: Inventory, rules: Rules, size: Size) -> Self {
         rules::preselect(&mut inventory.items, &rules);
         let mut state = State {
             snapshot,
@@ -216,7 +265,9 @@ impl State {
             tabs: Default::default(),
             found: Place::default(),
             show_small: false,
-            height: usize::from(rows.saturating_sub(CHROME)),
+            graphs: true,
+            window: Window::Day,
+            size,
         };
         state.choices = state.chosen_again();
         state.tab = Tab::ALL
@@ -284,15 +335,22 @@ impl State {
         self.place(self.view()).scroll
     }
 
+    /// List lines the terminal has room for, around the panel.
+    pub fn height(&self) -> usize {
+        usize::from(split(self.size, self.graphs, !self.filtering()).list)
+    }
+
     /// The list on screen.
     pub fn lines(&self) -> Vec<Line<'_>> {
         self.lines_in(self.view())
     }
 
     /// Sections in `Kind` order, each with its total and its rows by
-    /// footprint. A tab shows the kinds `Tab::of` gives it; a filter shows
-    /// every match of any kind. Without a filter, small rows that keep wait
-    /// behind a `More` line unless `show_small`.
+    /// footprint. A tab shows the kinds `Tab::of` gives it, under the column
+    /// titles the screen draws above the list; a filter shows every match of
+    /// any kind, with each section's column titles under it. Without a
+    /// filter, small rows that keep wait behind a `More` line unless
+    /// `show_small`.
     fn lines_in(&self, view: View) -> Vec<Line<'_>> {
         let needle = self.filter.to_lowercase();
         let lists = |item: &Item| match view {
@@ -309,6 +367,9 @@ impl State {
                 kind: items[0].kind,
                 total: total(items),
             });
+            if view == View::Found {
+                lines.push(Line::Titles(Tab::of(items[0].kind)));
+            }
             let (hidden, rows): (Vec<&Item>, Vec<&Item>) =
                 shown.into_iter().partition(|i| self.hides(i));
             lines.extend(rows.into_iter().map(Line::Row));
@@ -423,6 +484,9 @@ impl State {
                 self.mode = Mode::Filter;
             }
             KeyCode::Char('a') => self.show_small = !self.show_small,
+            KeyCode::Char('g') => self.graphs = !self.graphs,
+            KeyCode::Char(']') => self.window = self.window.turn(1),
+            KeyCode::Char('[') => self.window = self.window.turn(Window::ALL.len() - 1),
             KeyCode::Char('K') => return self.pin(Pin::Keep),
             KeyCode::Char('C') => return self.pin(Pin::Clean),
             KeyCode::Char(' ') => self.toggle(),
@@ -546,7 +610,7 @@ impl State {
     fn navigate(&mut self, code: KeyCode) {
         let view = self.view();
         let rows = selectable_rows(&self.lines_in(view));
-        let page = self.height.max(1);
+        let page = self.height().max(1);
         let Some(last) = rows.len().checked_sub(1) else {
             let scroll = &mut self.place_mut(view).scroll;
             *scroll = match code {
@@ -609,8 +673,8 @@ impl State {
     /// Restores what every event must leave true: confirming needs a choice,
     /// and in every list of `views()` the cursor is on a shown selectable row
     /// (the one at or after its line in `before` when its own row went away),
-    /// and the cursor's line, with its section header when it is the first
-    /// row, is on screen.
+    /// and the cursor's line, with its section header and column titles when
+    /// it is the first row, is on screen.
     fn settle(&mut self, before: &[(View, usize)]) {
         if self.mode == Mode::Confirm && self.chosen().is_empty() {
             self.mode = Mode::Browse;
@@ -633,16 +697,19 @@ impl State {
             .or_else(|| rows.iter().find(|&&(line, _)| line >= before))
             .or(rows.last())
             .cloned();
-        let header_above = current
-            .as_ref()
-            .is_some_and(|&(line, _)| line > 0 && matches!(lines[line - 1], Line::Section { .. }));
+        let headers_above = current.as_ref().map_or(0, |&(line, _)| {
+            let above = lines[..line].iter().rev();
+            above
+                .take_while(|l| matches!(l, Line::Section { .. } | Line::Titles(_)))
+                .count()
+        });
         let count = lines.len();
-        let height = self.height.max(1);
+        let height = self.height().max(1);
 
         let place = self.place_mut(view);
         place.cursor = current.as_ref().map(|(_, id)| id.clone());
         if let Some((line, _)) = current {
-            let top = if header_above { line - 1 } else { line };
+            let top = line - headers_above;
             if top < place.scroll {
                 place.scroll = top;
             } else if line >= place.scroll + height {
@@ -662,10 +729,15 @@ mod tests {
     use crate::rules::Pin;
 
     use super::super::fixture::{
-        MB, chars, key, listing, procs, rules, server_key, start, state, tall, tree,
+        MB, chars, key, listing, procs, rules, server_key, size, start, state, tall, tree,
     };
+    use ratatui::layout::Size;
+
+    use super::super::held::Window;
     use super::super::tab::Tab;
-    use super::{By, CHROME, Choice, Effect, Event, Line, Mode, State, update};
+    use super::{
+        By, CHROME, Choice, Effect, Event, Line, Mode, PREVIEW, Split, State, split, update,
+    };
 
     fn send(state: &mut State, events: impl IntoIterator<Item = Event>) -> Vec<Effect> {
         events.into_iter().map(|e| update(state, e)).collect()
@@ -831,7 +903,7 @@ mod tests {
             machine.push(proc);
         }
         let (snapshot, inventory) = listing(machine);
-        let mut s = State::new(snapshot, inventory, rules(&[]), CHROME + 40);
+        let mut s = State::new(snapshot, inventory, rules(&[]), size(CHROME + 40));
 
         go_to(&mut s, &app("Chat"));
         let mut cycle = Vec::new();
@@ -1014,7 +1086,7 @@ mod tests {
         let start = |keep: fn(Tab) -> bool| {
             let (snapshot, mut inventory) = listing(procs());
             inventory.items.retain(|i| keep(Tab::of(i.kind)));
-            State::new(snapshot, inventory, rules(&[]), CHROME + 40)
+            State::new(snapshot, inventory, rules(&[]), size(CHROME + 40))
         };
         assert_eq!(start(|_| true).tab, Tab::Sessions);
         let dev = start(|tab| tab != Tab::Sessions);
@@ -1274,7 +1346,7 @@ mod tests {
         let (snapshot, inventory) = listing(procs());
         let mut rules = rules(&[(&server_key(), Pin::Clean)]);
         rules.agent_idle_days = 1;
-        let s = State::new(snapshot, inventory, rules, CHROME + 40);
+        let s = State::new(snapshot, inventory, rules, size(CHROME + 40));
         assert_eq!(
             s.choices[&tree(200)],
             Choice {
@@ -1441,6 +1513,99 @@ mod tests {
     }
 
     #[test]
+    fn g_and_the_brackets_change_only_the_panel_and_its_window() {
+        let mut s = tall();
+        go_to(&mut s, &tree(200));
+        press(&mut s, &[KeyCode::Char(' ')]);
+        let rest = |s: &State| {
+            (
+                s.tab,
+                s.cursor().cloned(),
+                s.scroll(),
+                s.mode,
+                s.filter.clone(),
+                s.show_small,
+                s.choices.clone(),
+                s.rules.clone(),
+                s.notice.clone(),
+            )
+        };
+        let before = rest(&s);
+        assert_eq!((s.graphs, s.window), (true, Window::Day));
+        let full = s.height();
+
+        assert_eq!(press(&mut s, &[KeyCode::Char('g')]), [Effect::None]);
+        assert_eq!((s.graphs, s.window), (false, Window::Day));
+        assert_eq!(
+            s.height(),
+            usize::from(CHROME + 40 - CHROME),
+            "the panel's rows go to the list"
+        );
+        let mut windows = Vec::new();
+        for code in [']', ']', ']', '[', '['] {
+            assert_eq!(press(&mut s, &[KeyCode::Char(code)]), [Effect::None]);
+            windows.push(s.window);
+        }
+        assert_eq!(
+            windows,
+            [
+                Window::Week,
+                Window::Boot,
+                Window::Day,
+                Window::Boot,
+                Window::Week
+            ]
+        );
+        assert!(!s.graphs, "the brackets leave the panel off");
+        press(&mut s, &[KeyCode::Char('g')]);
+        assert_eq!((s.graphs, s.height()), (true, full));
+        assert_eq!(rest(&s), before, "nothing else moved");
+
+        press(&mut s, &[KeyCode::Char('/')]);
+        send(&mut s, chars("g[]"));
+        assert_eq!(s.filter, "g[]", "text while filtering");
+        assert_eq!((s.graphs, s.window), (true, Window::Week));
+        press(&mut s, &[KeyCode::Esc, KeyCode::Enter]);
+        assert_eq!(s.mode, Mode::Confirm);
+        press(&mut s, &[KeyCode::Char('g'), KeyCode::Char(']')]);
+        assert_eq!(
+            (s.mode, s.graphs, s.window),
+            (Mode::Confirm, true, Window::Week),
+            "the confirmation ignores them"
+        );
+    }
+
+    #[test]
+    fn the_panel_takes_rows_only_while_the_list_keeps_eight_lines() {
+        let at = |width, height| split(Size::new(width, height), true, true);
+        assert_eq!(
+            at(80, 24),
+            Split {
+                list: 11,
+                preview: PREVIEW,
+                chart: 0
+            },
+            "the preview without the chart"
+        );
+        assert_eq!(at(80, CHROME + 8 + PREVIEW - 1).preview, 0, "no room");
+        assert_eq!(at(80, CHROME + 8 + PREVIEW).list, 8);
+        for (width, height) in [(120, 40), (200, 60), (60, 30)] {
+            let split = at(width, height);
+            assert!(split.chart >= 8, "{width}x{height}: {split:?}");
+            assert!(split.list >= 8);
+            assert_eq!(split.list + split.preview + split.chart + CHROME, height);
+        }
+        assert_eq!(at(59, 60).preview, 0, "too narrow");
+        assert_eq!(split(Size::new(120, 40), false, true).list, 40 - CHROME);
+        assert_eq!(
+            split(Size::new(120, 40), true, false).list,
+            at(120, 40).list + 1,
+            "a filter's list has no titles row above it"
+        );
+        assert_eq!(at(0, 0).list, 0);
+    }
+
+    #[test]
     fn paging_and_scrolling_keep_the_cursor_on_screen() {
         let mut s = state(CHROME + 3);
         let on_screen = |s: &State| {
@@ -1449,7 +1614,7 @@ mod tests {
                 .iter()
                 .position(|l| matches!(l, Line::Row(i) if Some(&i.id) == s.cursor()))
                 .unwrap();
-            (s.scroll()..s.scroll() + s.height).contains(&line)
+            (s.scroll()..s.scroll() + s.height()).contains(&line)
         };
         press(&mut s, &[KeyCode::Char('2')]);
         assert_eq!(s.scroll(), 0);
@@ -1474,8 +1639,8 @@ mod tests {
         );
         assert!(on_screen(&s));
 
-        update(&mut s, Event::Resize { rows: 2 });
-        assert!(on_screen(&s) || s.height == 0);
+        update(&mut s, Event::Resize(size(2)));
+        assert!(on_screen(&s) || s.height() == 0);
         assert_eq!(
             press(&mut s, &[KeyCode::PageDown, KeyCode::Down]),
             [Effect::None, Effect::None]

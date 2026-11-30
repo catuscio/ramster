@@ -1,9 +1,13 @@
 //! `ramster` on a terminal: pick what to clean, then run it as `apply` does.
 
+mod columns;
 #[cfg(test)]
 mod fixture;
+mod held;
+mod panel;
 mod state;
 mod tab;
+mod theme;
 mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -15,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event as Input, KeyEventKind};
+use ratatui::layout::Size;
 
 use crate::act::{self, Decision, Outcome, Request};
 use crate::model::{Bytes, Host, Pid, ProcKey, Snapshot};
@@ -23,15 +28,27 @@ use crate::show::{self, size};
 use crate::{agents, cli, config, inventory, sys};
 
 use state::{Effect, Event, State, update};
+use theme::Theme;
 
 const REFRESH: Duration = Duration::from_secs(2);
+/// Saves the window and icon titles on the terminal's title stack.
+const PUSH_TITLE: &str = "\x1b[22;0t";
+/// Sets both titles.
+const SET_TITLE: &str = "\x1b]0;\u{1F439} RAMster\x07";
+/// Brings back the titles `PUSH_TITLE` saved.
+const POP_TITLE: &str = "\x1b[23;0t";
 /// How long a run waits for SIGTERM to end its targets: `apply`'s default.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// `rules` are what `path` holds now; `K` and `C` write changes to them back there.
+/// `rules` are what `path` holds now; `K` and `C` write changes to them back
+/// there. The colors are what `NO_COLOR` and `COLORTERM` ask for.
 pub fn run(rules: Rules, path: PathBuf) -> ExitCode {
+    let theme = Theme::detect(
+        std::env::var_os("NO_COLOR").as_deref(),
+        std::env::var_os("COLORTERM").as_deref(),
+    );
     let picked = match Screen::open() {
-        Ok(mut screen) => pick(&mut screen.0, rules, &path),
+        Ok(mut screen) => pick(&mut screen.0, theme, rules, &path),
         Err(e) => Err(e),
     };
     match picked {
@@ -44,17 +61,20 @@ pub fn run(rules: Rules, path: PathBuf) -> ExitCode {
     }
 }
 
-/// The terminal in raw mode on the alternate screen. Dropping it restores the
-/// terminal, except while panicking: the hook `ratatui::try_init` installs has
-/// restored it already, and leaving the alternate screen twice moves the
-/// cursor back over the panic message.
+/// The terminal in raw mode on the alternate screen, titled `🐹 RAMster`
+/// over the title it had, which waits on the terminal's title stack.
+/// Dropping it restores the terminal, except while panicking: the hook
+/// `ratatui::try_init` installs has restored it already, and leaving the
+/// alternate screen twice moves the cursor back over the panic message. The
+/// old title comes back either way.
 struct Screen(DefaultTerminal);
 
 impl Screen {
     fn open() -> io::Result<Self> {
-        ratatui::try_init()
-            .map(Screen)
-            .inspect_err(|_| ratatui::restore())
+        let terminal = ratatui::try_init().inspect_err(|_| ratatui::restore())?;
+        let screen = Screen(terminal);
+        title(&[PUSH_TITLE, SET_TITLE]);
+        Ok(screen)
     }
 }
 
@@ -63,24 +83,34 @@ impl Drop for Screen {
         if !std::thread::panicking() {
             ratatui::restore();
         }
+        title(&[POP_TITLE]);
     }
+}
+
+/// Writes title escapes; a terminal that takes none keeps its title.
+fn title(escapes: &[&str]) {
+    let mut out = io::stdout().lock();
+    let _ = out
+        .write_all(escapes.concat().as_bytes())
+        .and_then(|()| out.flush());
 }
 
 /// Shows the list until the person quits (`None`) or confirms requests.
 fn pick(
     terminal: &mut DefaultTerminal,
+    theme: Theme,
     rules: Rules,
     path: &Path,
 ) -> io::Result<Option<Vec<Request>>> {
     let (snapshot, inventory) = cli::measure();
-    let mut state = State::new(snapshot, inventory, rules, terminal.size()?.height);
+    let mut state = State::new(snapshot, inventory, rules, terminal.size()?);
     let mut due = Instant::now() + REFRESH;
     loop {
-        terminal.draw(|frame| view::view(&state, frame))?;
+        terminal.draw(|frame| view::view(&state, theme, frame))?;
         let event = if event::poll(due.saturating_duration_since(Instant::now()))? {
             match event::read()? {
                 Input::Key(key) if key.kind == KeyEventKind::Press => Event::Key(key),
-                Input::Resize(_, rows) => Event::Resize { rows },
+                Input::Resize(cols, rows) => Event::Resize(Size::new(cols, rows)),
                 _ => continue,
             }
         } else {

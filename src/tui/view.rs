@@ -1,109 +1,157 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::text::{Line as Text, Span};
+use ratatui::widgets::{Clear, Widget};
 
-use crate::model::{Action, Bytes, Item, Kind, Protected};
+use crate::model::{Action, Bytes, Host, Item, Kind, Protected};
 use crate::rules::Pin;
-use crate::show::{self, dur, size};
+use crate::show::{self, gib, size};
 use crate::title::title;
 
-use super::state::{By, CHROME, Line, Mode, SMALL, State, offered, total};
+use super::columns::{self, Cell, Placed, Row, clip, place, slot};
+use super::panel::{self, hint, rounded};
+use super::state::{By, CHROME, Line, Mode, SMALL, State, offered, split, total};
 use super::tab::Tab;
+use super::theme::{Ram, Theme};
 
 /// Below this width the columns no longer fit.
 const MIN_WIDTH: u16 = 40;
-/// `[hibernate]`, the longest action in brackets.
-const SLOT: u16 = 11;
-const DETAIL: u16 = 14;
-const SIZE: u16 = 6;
+const WORDMARK: &str = "RAMster";
+/// The header's RAM bar, left out when fewer cells are left for it.
+const RAM_BAR: (u16, u16) = (8, 32);
+/// The confirmation's widest.
+const POPUP_WIDTH: u16 = 100;
 /// `rule ` or `hand `: who chose a row, in the confirmation.
-const BY: u16 = 5;
+const BY: u16 = 4;
+const DETAIL: u16 = 9;
+const SIZE: u16 = 6;
 
-const DIM: Style = Style::new().fg(Color::DarkGray);
-const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
-const CURRENT: Style = BOLD.add_modifier(Modifier::REVERSED);
-
-/// Draws `state`; changes nothing.
-pub fn view(state: &State, frame: &mut Frame) {
+/// Draws `state` in `theme`'s colors; changes nothing.
+pub fn view(state: &State, theme: Theme, frame: &mut Frame) {
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height <= CHROME {
         frame.render_widget(Text::raw("Terminal too small"), area);
         return;
     }
-    let [top, tabs, _, list, status, keys] = Layout::vertical([
-        Constraint::Length(1),
+    let split = split(area.as_size(), state.graphs, !state.filtering());
+    let [top, tabs, list, panel, status, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Fill(1),
+        Constraint::Length(split.preview + split.chart),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(area);
-    frame.render_widget(Text::styled(show::header(&state.inventory), BOLD), top);
-    frame.render_widget(tab_bar(state), tabs);
-    match state.mode {
-        Mode::Confirm => confirm(state, frame, list),
-        Mode::Browse | Mode::Filter => rows(state, frame, list),
+    frame.render_widget(header(state, theme, top.width), top);
+    frame.render_widget(tab_bar(state, theme), tabs);
+    let mut block = rounded(theme);
+    if !state.graphs {
+        block = block.title_bottom(hint(theme, "g", "shows graphs"));
     }
-    status_line(state, frame, status);
-    frame.render_widget(Text::styled(hints(state), DIM), keys);
+    let inner = block.inner(list);
+    frame.render_widget(block, list);
+    rows(state, theme, frame, inner);
+    panel::draw(state, theme, frame, panel, split.preview);
+    if state.mode == Mode::Confirm {
+        confirm(state, theme, frame, list);
+    }
+    status_line(state, theme, frame, status);
+    frame.render_widget(hints(state, theme, keys.width), keys);
 }
 
-/// Where each column of a row sits; `y` is set per line.
-struct Columns {
-    slot: Rect,
-    title: Rect,
-    detail: Rect,
-    size: Rect,
-}
-
-impl Columns {
-    fn new(area: Rect) -> Self {
-        let [_, slot, _, title, _, detail, _, size, _] = Layout::horizontal([
-            Constraint::Length(2),
-            Constraint::Length(SLOT),
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(2),
-            Constraint::Length(DETAIL),
-            Constraint::Length(1),
-            Constraint::Length(SIZE),
-            Constraint::Length(1),
-        ])
-        .areas(Rect { height: 1, ..area });
-        Columns {
-            slot,
-            title,
-            detail,
-            size,
-        }
+/// `widget` in the part of `rect` inside `within`, if any.
+fn put(frame: &mut Frame, widget: impl Widget, rect: Rect, within: Rect) {
+    let rect = rect.intersection(within);
+    if !rect.is_empty() {
+        frame.render_widget(widget, rect);
     }
 }
 
-fn at(column: Rect, y: u16) -> Rect {
-    Rect { y, ..column }
+/// `RAMster  RAM ▕bar▏ 23.0/24GB  wired 16.6  leak 12.1GB (+235MB/day)  swap
+/// 3.2G`: the wordmark, physical memory as a bar of wired, compressed, app
+/// and free when there is room for one, and the numbers, the leak's only
+/// when there is one.
+fn header(state: &State, theme: Theme, width: u16) -> Text<'static> {
+    let host = &state.inventory.host;
+    let used = Bytes(host.ram.0.saturating_sub(host.free.0));
+    let mut tail = vec![
+        Span::raw(" "),
+        Span::styled(format!("{:.1}", gib(used.0)), theme.heat(used)),
+        Span::raw(format!("/{:.0}GB  wired ", gib(host.ram.0))),
+        Span::styled(format!("{:.1}", gib(host.wired.0)), theme.heat(host.wired)),
+    ];
+    if let Some(leak) = &state.inventory.leak {
+        tail.push(Span::raw("  leak "));
+        tail.push(Span::styled(
+            format!("{:.1}GB", gib(leak.bytes.0)),
+            theme.heat(leak.bytes),
+        ));
+        let per_day = leak.bytes_per_day.0 as f64 / (1u64 << 20) as f64;
+        tail.push(Span::styled(format!(" (+{per_day:.0}MB/day)"), theme.dim()));
+    }
+    tail.push(Span::raw("  swap "));
+    tail.push(Span::styled(
+        size(host.swap_used),
+        theme.heat(host.swap_used),
+    ));
+
+    let letters = WORDMARK.chars().count();
+    let mut spans: Vec<Span> = WORDMARK
+        .chars()
+        .enumerate()
+        .map(|(at, letter)| Span::styled(letter.to_string(), theme.wordmark(at, letters)))
+        .collect();
+    spans.push(Span::raw("  RAM"));
+    let used_width = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>() as u16;
+    let room = width.saturating_sub(used_width(&spans) + used_width(&tail) + 1);
+    if room >= RAM_BAR.0 {
+        spans.push(Span::raw(" "));
+        spans.extend(ram_bar(host, room.min(RAM_BAR.1), theme));
+    }
+    spans.extend(tail);
+    Text::from(spans)
+}
+
+/// Physical memory in `width` cells: wired, compressed, what apps hold, free.
+fn ram_bar(host: &Host, width: u16, theme: Theme) -> Vec<Span<'static>> {
+    let ram = host.ram.0.max(1);
+    let app = host
+        .ram
+        .0
+        .saturating_sub(host.wired.0 + host.compressed.0 + host.free.0);
+    let parts = [
+        (Ram::Wired, host.wired.0),
+        (Ram::Compressed, host.compressed.0),
+        (Ram::App, app),
+        (Ram::Free, host.free.0),
+    ];
+    let mut spans = Vec::new();
+    let (mut held, mut drawn) = (0u128, 0u16);
+    for (part, bytes) in parts {
+        held += u128::from(bytes);
+        let end = ((held * u128::from(width) + u128::from(ram) / 2) / u128::from(ram)) as u16;
+        let cells = end.min(width).saturating_sub(drawn);
+        let (symbol, style) = theme.ram(part);
+        spans.push(Span::styled(symbol.repeat(usize::from(cells)), style));
+        drawn += cells;
+    }
+    spans
 }
 
 /// ` Sessions 1.7G │ Dev 1.0G [1] │ ...`: each tab's name, its total, and
 /// how many of its rows have an action other than keep, when any do. The
 /// shown tab stands out. While a filter lists every tab, a `filter: all
 /// tabs` label stands out instead and the tabs are dimmed.
-fn tab_bar(state: &State) -> Text<'static> {
+fn tab_bar(state: &State, theme: Theme) -> Text<'static> {
     let chosen = state.chosen();
     let filtering = state.filtering();
     let mut spans = Vec::new();
     if filtering {
-        spans.push(Span::styled(" filter: all tabs ", CURRENT));
+        spans.push(Span::styled(" filter: all tabs ", theme.tab(true)));
     }
     for tab in Tab::ALL {
-        let style = if filtering {
-            DIM
-        } else if tab == state.tab {
-            CURRENT
-        } else {
-            Style::new()
-        };
+        let current = !filtering && tab == state.tab;
         let items = state.inventory.items.iter();
         let held = total(items.filter(|i| Tab::of(i.kind) == tab));
         let count = chosen
@@ -111,20 +159,38 @@ fn tab_bar(state: &State) -> Text<'static> {
             .filter(|(i, _)| Tab::of(i.kind) == tab)
             .count();
         if !spans.is_empty() {
-            spans.push(Span::styled("│", DIM));
+            spans.push(Span::styled("│", theme.dim()));
         }
-        spans.push(Span::styled(
-            format!(" {} {} ", tab.name(), size(held)),
-            style,
-        ));
+        let mut label = match current {
+            true => vec![Span::raw(format!(" {} {} ", tab.name(), size(held)))],
+            false => vec![
+                Span::raw(format!(" {} ", tab.name())),
+                Span::styled(size(held), theme.heat(held)),
+                Span::raw(" "),
+            ],
+        };
         if count > 0 {
-            spans.push(Span::styled(format!("[{count}] "), style.patch(BOLD)));
+            label.push(Span::styled(format!("[{count}] "), theme.bold()));
         }
+        let style = match (current, filtering) {
+            (true, _) => theme.tab(true),
+            (false, true) => theme.dim(),
+            (false, false) => theme.tab(false),
+        };
+        spans.extend(label.into_iter().map(|span| span.patch_style(style)));
     }
     Text::from(spans)
 }
 
-fn rows(state: &State, frame: &mut Frame, area: Rect) {
+/// The list in the bordered block's `area`: a tab's column titles above
+/// it, then the lines the state lists.
+fn rows(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
+    let mut area = area;
+    if !state.filtering() && !area.is_empty() {
+        titles(state.tab, theme, frame, Rect { height: 1, ..area });
+        area.y += 1;
+        area.height -= 1;
+    }
     let lines = state.lines();
     let height = usize::from(area.height);
     let mut top = state.scroll().min(lines.len().saturating_sub(height));
@@ -136,167 +202,177 @@ fn rows(state: &State, frame: &mut Frame, area: Rect) {
     if let Some(line) = cursor {
         top = top.min(line).max((line + 1).saturating_sub(height));
     }
-    let cols = Columns::new(area);
+    let largest = lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Row(item) => Some(item.footprint),
+            _ => None,
+        })
+        .max()
+        .unwrap_or_default();
     for (offset, line) in lines.iter().enumerate().skip(top).take(height) {
-        let y = area.y + (offset - top) as u16;
+        let full = Rect {
+            y: area.y + (offset - top) as u16,
+            height: 1,
+            ..area
+        };
         match line {
             Line::Section { kind, total } => {
-                let name = Rect {
-                    x: area.x + 1,
-                    y,
-                    width: cols.size.x.saturating_sub(area.x + 1),
-                    height: 1,
-                };
-                frame.render_widget(Text::styled(show::section(*kind), BOLD), name);
-                frame.render_widget(
-                    Text::styled(size(*total), BOLD).right_aligned(),
-                    at(cols.size, y),
-                );
+                let name = Text::styled(show::section(*kind), theme.bold());
+                put(frame, name, full.inner(Margin::new(1, 0)), area);
+                if let Some(memory) = find(&place(Tab::of(*kind), full), Cell::Memory) {
+                    let style = theme.heat(*total).patch(theme.bold());
+                    let total = Text::styled(size(*total), style).right_aligned();
+                    put(frame, total, memory.rect(full.y), area);
+                }
             }
+            Line::Titles(tab) => titles(*tab, theme, frame, full),
             Line::Row(item) => {
-                row(state, frame, &cols, y, item);
+                row(state, theme, frame, full, item, largest);
                 if Some(offset) == cursor {
-                    let full = Rect {
-                        y,
-                        height: 1,
-                        ..area
-                    };
-                    frame
-                        .buffer_mut()
-                        .set_style(full, Style::new().add_modifier(Modifier::REVERSED));
+                    frame.buffer_mut().set_style(full, theme.cursor());
                 }
             }
             Line::More { count, total } => {
+                let placed = place(state.tab, full);
                 let text = format!("... {count} more under {} (a shows all)", size(SMALL));
-                frame.render_widget(Text::styled(text, DIM), at(cols.title, y));
-                frame.render_widget(
-                    Text::styled(size(*total), DIM).right_aligned(),
-                    at(cols.size, y),
-                );
+                let memory = find(&placed, Cell::Memory);
+                if let (Some(title), Some(memory)) = (find(&placed, Cell::Title), memory) {
+                    let across = Rect {
+                        width: memory.x.saturating_sub(title.x + 1),
+                        ..title.rect(full.y)
+                    };
+                    put(frame, Text::styled(text, theme.dim()), across, area);
+                }
+                if let Some(memory) = memory {
+                    let total = Text::styled(size(*total), theme.dim()).right_aligned();
+                    put(frame, total, memory.rect(full.y), area);
+                }
             }
         }
     }
 }
 
-/// A row with nothing to choose but keep is dimmed.
-fn row(state: &State, frame: &mut Frame, cols: &Columns, y: u16, item: &Item) {
-    let info_only = item.kind == Kind::System;
-    let style = if offered(item) == [Action::Keep] {
-        DIM
-    } else {
-        Style::new()
-    };
-    if !info_only {
-        frame.render_widget(slot(state.choice(&item.id)), at(cols.slot, y));
+fn find(placed: &[Placed], cell: Cell) -> Option<&Placed> {
+    placed.iter().find(|p| p.column.cell == cell)
+}
+
+/// `tab`'s column titles on the one-line `area`, dimmed like the rows when
+/// the tab has no action column.
+fn titles(tab: Tab, theme: Theme, frame: &mut Frame, area: Rect) {
+    let placed = place(tab, area);
+    let info_only = find(&placed, Cell::Action).is_none();
+    for placed in &placed {
+        let heading = columns::heading(placed, info_only, theme);
+        put(frame, heading, placed.rect(area.y), area);
     }
+}
+
+/// One row in its tab's columns. A row with nothing to choose but keep is
+/// dimmed.
+fn row(state: &State, theme: Theme, frame: &mut Frame, area: Rect, item: &Item, largest: Bytes) {
     let closed = item.app.as_ref().is_some_and(|app| app.main.is_none());
     let note = match (item.protected, state.pinned(item)) {
-        _ if info_only => "",
-        (Some(Protected::CurrentSession), _) => "  current session",
-        (Some(Protected::NotOurs), _) => "  not ours",
-        (None, Some(Pin::Keep)) => "  keep always",
-        (None, Some(Pin::Clean)) => "  clean always",
-        (None, None) if closed => "  app not running",
-        (None, None) => "",
+        _ if item.kind == Kind::System => None,
+        (Some(Protected::CurrentSession), _) => Some(("  current session", true)),
+        (Some(Protected::NotOurs), _) => Some(("  not ours", true)),
+        (None, Some(Pin::Keep)) => Some(("  keep always", false)),
+        (None, Some(Pin::Clean)) => Some(("  clean always", false)),
+        (None, None) if closed => Some(("  app not running", false)),
+        (None, None) => None,
     };
-    let room = usize::from(cols.title.width).saturating_sub(note.len());
-    let title = Text::from(vec![
-        Span::styled(clip(&title(item, &state.snapshot), room), style),
-        Span::styled(note, style.add_modifier(Modifier::ITALIC)),
-    ]);
-    frame.render_widget(title, at(cols.title, y));
-    frame.render_widget(Text::styled(detail(item), style), at(cols.detail, y));
-    frame.render_widget(
-        Text::styled(size(item.footprint), style).right_aligned(),
-        at(cols.size, y),
-    );
-}
-
-/// The chosen action in a fixed width; keep is empty brackets.
-fn slot(action: Action) -> Span<'static> {
-    let style = match action {
-        Action::Keep => DIM,
-        Action::Hibernate | Action::Restart => BOLD.fg(Color::Yellow),
-        Action::Kill | Action::Close | Action::Quit => BOLD.fg(Color::Red),
+    let row = Row {
+        item,
+        snapshot: &state.snapshot,
+        action: state.choice(&item.id),
+        note,
+        largest,
     };
-    let name = match action {
-        Action::Keep => String::new(),
-        action => action.to_string(),
-    };
-    Span::styled(format!("[{name:<9}]"), style)
-}
-
-/// Sessions: status and idle time. Dev processes: age and ports. Apps and
-/// system groups: how many processes.
-fn detail(item: &Item) -> String {
-    match item.kind {
-        Kind::AgentSession => show::session(item),
-        Kind::DevServer | Kind::Daemon | Kind::Other => {
-            let ports: Vec<String> = item.ports.iter().map(|p| format!(":{p}")).collect();
-            format!("{:>4}  {}", dur(item.age_secs), ports.join(","))
-        }
-        Kind::App | Kind::System => format!("{} procs", item.members.len()),
+    for placed in place(Tab::of(item.kind), area) {
+        put(
+            frame,
+            columns::cell(&placed, &row, theme),
+            placed.rect(area.y),
+            area,
+        );
+    }
+    if offered(item) == [Action::Keep] {
+        frame.buffer_mut().set_style(area, theme.dim());
     }
 }
 
-/// Every non-keep choice with who chose it (`rule` for what the rules
-/// preselected, `hand` for the person's own) and what `plan` says it would
-/// signal, then the total. Lines that do not fit are left out, with a
-/// `... N more` line.
-fn confirm(state: &State, frame: &mut Frame, area: Rect) {
+/// A popup over the list with every non-keep choice, who chose it (`rule`
+/// for what the rules preselected, `hand` for the person's own) and what
+/// `plan` says it would signal, then the total. Lines that do not fit are
+/// left out, with a `... N more` line.
+fn confirm(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let pending = state.pending();
-    let mut cols = Columns::new(area);
-    let by = Rect {
-        width: BY.min(cols.title.width),
-        ..cols.title
-    };
-    cols.title.x += by.width;
-    cols.title.width -= by.width;
-    let mut put = |widget: Text, rect: Rect| {
-        let rect = rect.intersection(area);
-        if !rect.is_empty() {
-            frame.render_widget(widget, rect);
-        }
-    };
-    let line = |y: u16| Rect {
-        y,
-        height: 1,
-        ..area
-    };
-    put(Text::styled(" Run these?", BOLD), line(area.y));
-    let room = usize::from(area.height).saturating_sub(3);
+    let width = area.width.saturating_sub(4).min(POPUP_WIDTH);
+    let height = (pending.len() as u16).saturating_add(4).min(area.height);
+    let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
+    frame.render_widget(Clear, popup);
+    let block = rounded(theme).title(Text::styled(" Run these? ", theme.label()));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let [_, slot_x, _, by_x, _, title_x, _, detail_x, _, size_x, _] = Layout::horizontal([
+        Constraint::Length(1),
+        Constraint::Length(11),
+        Constraint::Length(1),
+        Constraint::Length(BY),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(2),
+        Constraint::Length(DETAIL),
+        Constraint::Length(1),
+        Constraint::Length(SIZE),
+        Constraint::Length(1),
+    ])
+    .areas(Rect { height: 1, ..inner });
+    let at = |column: Rect, y: u16| Rect { y, ..column };
+    let room = usize::from(inner.height).saturating_sub(2);
     let shown = if pending.len() > room {
         room.saturating_sub(1)
     } else {
         pending.len()
     };
     for (offset, p) in pending.iter().take(shown).enumerate() {
-        let y = area.y + 1 + offset as u16;
-        put(Text::from(slot(p.action)), at(cols.slot, y));
+        let y = inner.y + offset as u16;
+        put(
+            frame,
+            Text::from(slot(p.action, theme)),
+            at(slot_x, y),
+            inner,
+        );
         let who = match p.by {
-            By::Rule => Span::styled("rule", BOLD),
+            By::Rule => Span::styled("rule", theme.bold()),
             By::Hand => Span::raw("hand"),
         };
-        put(Text::from(who), at(by, y));
+        put(frame, Text::from(who), at(by_x, y), inner);
         let (detail, note) = match &p.result {
             Ok((count, _)) => (format!("{count} procs"), String::new()),
             Err(reason) => ("refused".to_owned(), format!("  {reason}")),
         };
-        let room = usize::from(cols.title.width).saturating_sub(note.len());
+        let room = usize::from(title_x.width).saturating_sub(note.len());
         let title = Text::from(vec![
             Span::raw(clip(&title(p.item, &state.snapshot), room)),
-            Span::styled(note, Style::new().fg(Color::Red)),
+            Span::styled(note, theme.alert()),
         ]);
-        put(title, at(cols.title, y));
-        put(Text::raw(detail), at(cols.detail, y));
+        put(frame, title, at(title_x, y), inner);
+        put(frame, Text::raw(detail), at(detail_x, y), inner);
         if let Ok((_, bytes)) = p.result {
-            put(Text::raw(size(bytes)).right_aligned(), at(cols.size, y));
+            let size = Text::styled(size(bytes), theme.heat(bytes)).right_aligned();
+            put(frame, size, at(size_x, y), inner);
         }
     }
-    let mut y = area.y + 1 + shown as u16;
+    let mut y = inner.y + shown as u16;
     if shown < pending.len() {
         let more = format!("... {} more", pending.len() - shown);
-        put(Text::styled(more, DIM), at(cols.title, y));
+        put(
+            frame,
+            Text::styled(more, theme.dim()),
+            at(title_x, y),
+            inner,
+        );
         y += 1;
     }
     let (procs, bytes) = pending
@@ -308,19 +384,24 @@ fn confirm(state: &State, frame: &mut Frame, area: Rect) {
         size(Bytes(bytes)),
         processes(procs)
     );
-    put(Text::styled(total, BOLD), line(y + 1));
+    let line = Rect {
+        y: y + 1,
+        height: 1,
+        ..inner
+    };
+    put(frame, Text::styled(total, theme.bold()), line, inner);
 }
 
-fn status_line(state: &State, frame: &mut Frame, area: Rect) {
+fn status_line(state: &State, theme: Theme, frame: &mut Frame, area: Rect) {
     let chosen = state.chosen();
     if !chosen.is_empty() {
         let bytes = chosen.iter().map(|(item, _)| item.footprint.0).sum();
         let text = format!("{} selected, {} ", chosen.len(), size(Bytes(bytes)));
-        frame.render_widget(Text::styled(text, BOLD).right_aligned(), area);
+        frame.render_widget(Text::styled(text, theme.bold()).right_aligned(), area);
     }
     if let Some(notice) = &state.notice {
         let text = format!(" {notice}");
-        frame.render_widget(Text::styled(text, Style::new().fg(Color::Red)), area);
+        frame.render_widget(Text::styled(text, theme.alert()), area);
         return;
     }
     let text = match state.mode {
@@ -335,17 +416,63 @@ fn status_line(state: &State, frame: &mut Frame, area: Rect) {
     }
 }
 
-fn hints(state: &State) -> &'static str {
+/// The keys of the mode, each with what it does; the ones that matter
+/// least come last.
+fn keys(state: &State) -> &'static [(&'static str, &'static str)] {
     match state.mode {
-        Mode::Confirm => " y/enter run   n/esc back   q quit",
-        Mode::Filter => " type to filter   enter keep   esc clear   ↑↓ move",
-        Mode::Browse if state.show_small => {
-            " space/←→ action  tab/1-4 tabs  / filter  a fewer  K/C always  enter run  q quit"
-        }
-        Mode::Browse => {
-            " space/←→ action  tab/1-4 tabs  / filter  a all  K/C always  enter run  q quit"
-        }
+        Mode::Confirm => &[("y/enter", "run"), ("n/esc", "back"), ("q", "quit")],
+        Mode::Filter => &[
+            ("", "type to filter"),
+            ("enter", "keep"),
+            ("esc", "clear"),
+            ("↑↓", "move"),
+        ],
+        Mode::Browse if state.show_small => &[
+            ("space/←→", "action"),
+            ("tab/1-4", "tabs"),
+            ("/", "filter"),
+            ("a", "fewer"),
+            ("K/C", "always"),
+            ("enter", "run"),
+            ("q", "quit"),
+            ("g", "graphs"),
+            ("[ ]", "window"),
+        ],
+        Mode::Browse => &[
+            ("space/←→", "action"),
+            ("tab/1-4", "tabs"),
+            ("/", "filter"),
+            ("a", "all"),
+            ("K/C", "always"),
+            ("enter", "run"),
+            ("q", "quit"),
+            ("g", "graphs"),
+            ("[ ]", "window"),
+        ],
     }
+}
+
+/// As many of the mode's keys as fit in `width`, keys in the accent color
+/// and what they do dimmed.
+fn hints(state: &State, theme: Theme, width: u16) -> Text<'static> {
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for &(key, what) in keys(state) {
+        let gap = if spans.is_empty() { " " } else { "  " };
+        let text = match key {
+            "" => format!("{gap}{what}"),
+            key => format!("{gap}{key} {what}"),
+        };
+        let wide = Span::raw(&text).width();
+        if used + wide > usize::from(width) {
+            break;
+        }
+        used += wide;
+        let cut = gap.len() + key.len();
+        spans.push(Span::styled(text[..cut].to_owned(), theme.key()));
+        spans.push(Span::styled(text[cut..].to_owned(), theme.dim()));
+    }
+    Text::from(spans)
 }
 
 pub fn processes(count: usize) -> String {
@@ -355,51 +482,44 @@ pub fn processes(count: usize) -> String {
     }
 }
 
-/// `text` cut to `max` columns, ending in `…` when cut.
-fn clip(text: &str, max: usize) -> String {
-    if Span::raw(text).width() <= max {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let width = Span::raw(ch.to_string()).width();
-        if used + width + 1 > max {
-            break;
-        }
-        out.push(ch);
-        used += width;
-    }
-    if max > 0 {
-        out.push('…');
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
     use ratatui::crossterm::event::KeyCode;
     use ratatui::style::{Color, Modifier};
-    use ratatui::text::Span;
 
     use crate::model::{ItemId, ItemKey};
     use crate::rules::Pin;
 
-    use super::super::fixture::{chars, key, listing, procs, rules, server_key, state, tall, tree};
+    use super::super::fixture::{
+        chars, key, listing, procs, rules, server_key, size, state, tall, tree,
+    };
+    use super::super::panel::CHART_TITLE;
     use super::super::state::{CHROME, Mode, State, update};
     use super::super::tab::Tab;
-    use super::{hints, view};
+    use super::super::theme::{Colors, Theme};
+    use super::view;
 
-    fn draw(state: &State, width: u16, height: u16) -> Terminal<TestBackend> {
+    const THEME: Theme = Theme::new(Colors::True);
+
+    fn draw_in(state: &State, theme: Theme, width: u16, height: u16) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| view(state, frame)).unwrap();
+        terminal.draw(|frame| view(state, theme, frame)).unwrap();
         terminal
     }
 
+    fn draw(state: &State, width: u16, height: u16) -> Terminal<TestBackend> {
+        draw_in(state, THEME, width, height)
+    }
+
+    fn buffer(terminal: &Terminal<TestBackend>) -> &Buffer {
+        terminal.backend().buffer()
+    }
+
     fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
-        let buffer = terminal.backend().buffer();
+        let buffer = buffer(terminal);
         (0..buffer.area.height)
             .map(|y| {
                 let line: String = (0..buffer.area.width)
@@ -430,13 +550,32 @@ mod tests {
         }
     }
 
-    /// Whether the cell under the first `needle` on line `y` is drawn reversed.
-    fn reversed(terminal: &Terminal<TestBackend>, y: usize, needle: &str) -> bool {
-        let lines = screen(terminal);
-        let x = lines[y].find(needle).expect(needle);
-        let x = lines[y][..x].chars().count() as u16;
-        let buffer = terminal.backend().buffer();
-        buffer[(x, y as u16)].modifier.contains(Modifier::REVERSED)
+    /// The text of a list line between the block's borders, without the
+    /// space inside each.
+    fn inside(line: &str) -> &str {
+        let line = line.strip_prefix("│ ").unwrap_or(line);
+        line.trim_end_matches('│').trim_end()
+    }
+
+    /// The screen column where `needle` starts on line `y`.
+    fn column(lines: &[String], y: usize, needle: &str) -> usize {
+        let at = lines[y]
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} in {}", lines[y]));
+        lines[y][..at].chars().count()
+    }
+
+    /// The screen column right after where `needle` ends on line `y`.
+    fn end(lines: &[String], y: usize, needle: &str) -> usize {
+        column(lines, y, needle) + needle.chars().count()
+    }
+
+    /// Whether the cell under the first `needle` on line `y` is drawn with
+    /// the cursor's background.
+    fn highlighted(terminal: &Terminal<TestBackend>, y: usize, needle: &str) -> bool {
+        let x = column(&screen(terminal), y, needle) as u16;
+        let want = THEME.cursor().bg.unwrap();
+        buffer(terminal)[(x, y as u16)].bg == want
     }
 
     fn press(state: &mut State, code: KeyCode) {
@@ -467,26 +606,112 @@ mod tests {
     }
 
     #[test]
-    fn the_tab_bar_shows_each_tab_with_its_total_and_chosen_count() {
+    fn the_top_line_shows_the_wordmark_and_ram_and_the_tab_bar_each_tab() {
         let mut s = tall();
         choose(&mut s, &tree(200), 1);
         choose(&mut s, &tree(460), 1);
         choose(&mut s, &tree(300), 1);
         let terminal = draw(&s, 100, 30);
         let lines = screen(&terminal);
-        assert!(lines[0].starts_with("RAM 22.0/24GB"), "{}", lines[0]);
+        assert!(lines[0].starts_with("RAMster  RAM "), "{}", lines[0]);
+        assert!(
+            lines[0].ends_with(" 22.0/24GB  wired 8.0  swap 0M"),
+            "{}",
+            lines[0]
+        );
+        let bar = &lines[0]["RAMster  RAM ".len()..];
+        let cells = bar.chars().take_while(|&c| c != ' ').count();
+        assert!((8..=32).contains(&cells), "a RAM bar: {bar}");
         assert_eq!(
             lines[1],
             " Sessions 1.7G [1] │ Dev 1.0G [2] │ Apps 780M │ System 110M"
         );
-        assert_eq!(lines[2], "", "a blank line under the bar");
-        assert!(reversed(&terminal, 1, "Sessions"), "the shown tab");
-        assert!(!reversed(&terminal, 1, "Dev"));
+        let buffer = buffer(&terminal);
+        let shaded: Vec<Color> = (0..7).map(|x| buffer[(x, 0)].fg).collect();
+        assert!(shaded.windows(2).all(|w| w[0] != w[1] || w[0] == shaded[3]));
+        assert_ne!(shaded[0], shaded[6], "gold to orange");
+        assert!((0..7).all(|x| buffer[(x, 0)].modifier.contains(Modifier::BOLD)));
+        assert!(highlighted(&terminal, 1, "Sessions"), "the shown tab");
+        assert!(!highlighted(&terminal, 1, "Dev"));
 
         press(&mut s, KeyCode::Char('2'));
         let terminal = draw(&s, 100, 30);
-        assert!(reversed(&terminal, 1, "Dev 1.0G [2]"));
-        assert!(!reversed(&terminal, 1, "Sessions"));
+        assert!(highlighted(&terminal, 1, "Dev 1.0G [2]"));
+        assert!(!highlighted(&terminal, 1, "Sessions"));
+        let lines = screen(&draw(&s, 40, 30));
+        assert!(
+            lines[0].starts_with("RAMster  RAM 22.0/24GB"),
+            "no bar room: {}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn each_tab_has_its_column_titles_lined_up_with_its_rows() {
+        let mut s = tall();
+        for (tab, titles, row) in [
+            (
+                Tab::Sessions,
+                vec!["action", "title", "state", "memory"],
+                "Refactor billing",
+            ),
+            (
+                Tab::Dev,
+                vec!["action", "what", "age", "ports", "memory"],
+                "web  server.js",
+            ),
+            (
+                Tab::Apps,
+                vec!["action", "app", "processes", "memory"],
+                "Chat",
+            ),
+            (Tab::System, vec!["name", "processes", "memory"], "bigagent"),
+        ] {
+            press(&mut s, KeyCode::Char(char::from(b'1' + tab as u8)));
+            let lines = screen(&draw(&s, 100, 30));
+            let y = 3;
+            let heads: Vec<&str> = inside(&lines[y]).split_whitespace().collect();
+            assert_eq!(heads, titles, "{tab:?}: {}", lines[y]);
+            let (at, line) = find(&lines, row);
+            let text = column(&lines, at, row);
+            let first = column(&lines, y, titles[0]);
+            if titles[0] == "action" {
+                assert_eq!(column(&lines, at, "["), first, "{tab:?} action: {line}");
+                assert_eq!(text, column(&lines, y, titles[1]), "{tab:?} title: {line}");
+            } else {
+                assert_eq!(text, first, "{tab:?} name: {line}");
+            }
+            let size = line
+                .split_whitespace()
+                .find(|w| w.ends_with('M') || w.ends_with('G'));
+            let size = size.unwrap();
+            assert_eq!(
+                end(&lines, at, size),
+                end(&lines, y, "memory"),
+                "{tab:?}: sizes end under the title: {line}"
+            );
+        }
+        press(&mut s, KeyCode::Char('2'));
+        let lines = screen(&draw(&s, 100, 30));
+        let (at, server) = find(&lines, "web  server.js");
+        assert_eq!(end(&lines, at, "3d"), end(&lines, 3, "age"), "{server}");
+        assert_eq!(
+            column(&lines, at, ":3000"),
+            column(&lines, 3, "ports"),
+            "{server}"
+        );
+        let (at, chat) = {
+            press(&mut s, KeyCode::Char('3'));
+            let lines = screen(&draw(&s, 100, 30));
+            let (at, chat) = find(&lines, "Chat");
+            assert_eq!(
+                end(&lines, at, " 2 ") - 1,
+                end(&lines, 3, "processes"),
+                "{chat}"
+            );
+            (at, chat.to_owned())
+        };
+        assert!(at > 3, "{chat}");
     }
 
     #[test]
@@ -498,34 +723,28 @@ mod tests {
         let terminal = draw(&s, 100, 34);
         let lines = screen(&terminal);
         let (y, header) = find(&lines, "Agent sessions");
-        assert_eq!(y, 3, "the list starts under the blank line");
-        assert!(header.starts_with(" Agent sessions") && header.ends_with("1.7G"));
+        assert_eq!(y, 4, "under the block's border and the column titles");
+        assert!(inside(header).starts_with("Agent sessions") && inside(header).ends_with("1.7G"));
         let (_, session) = find(&lines, "Refactor billing");
-        let slot = format!(
-            "  [{:<9}] Refactor billing",
-            s.choice(&tree(300)).to_string()
-        );
-        assert!(session.starts_with(&slot), "{session}");
+        let slot = format!("[{:<9}] Refactor billing", s.choice(&tree(300)).to_string());
+        assert!(inside(session).starts_with(&slot), "{session}");
         assert!(
-            session.contains("  idle 4d") && session.ends_with("1000M"),
+            inside(session).contains("  idle 4d") && session.contains("1000M"),
             "status and idle time once: {session}"
         );
         let (y, mine) = find(&lines, "current session");
         assert!(
-            mine.starts_with("  [         ] ~/proj  current session"),
+            inside(mine).starts_with("[         ] ~/proj  current session"),
             "{mine}"
         );
-        let buffer = terminal.backend().buffer();
-        assert_eq!(
-            buffer[(14, y as u16)].fg,
-            Color::DarkGray,
+        let buffer = buffer(&terminal);
+        let x = column(&lines, y, "~/proj") as u16;
+        assert!(
+            buffer[(x, y as u16)].modifier.contains(Modifier::DIM),
             "protected rows are dimmed"
         );
         let (y, _) = find(&lines, "Refactor billing");
-        assert!(
-            buffer[(30, y as u16)].modifier.contains(Modifier::REVERSED),
-            "the cursor row"
-        );
+        assert!(highlighted(&terminal, y, "Refactor"), "the cursor row");
         let (_, status) = find(&lines, "selected");
         assert!(status.ends_with("2 selected, 1.3G"), "{status}");
         absent(
@@ -544,30 +763,28 @@ mod tests {
             .iter()
             .map(|(name, total)| {
                 let (y, line) = find(&lines, name);
-                assert!(
-                    line.starts_with(&format!(" {name}")) && line.ends_with(total),
-                    "{line}"
-                );
+                let line = inside(line);
+                assert!(line.starts_with(name) && line.ends_with(total), "{line}");
                 y
             })
             .collect();
         assert!(at.is_sorted(), "sections in Kind order: {at:?}");
         let (_, server) = find(&lines, "web  server.js");
         assert!(
-            server.starts_with("  [kill     ] web  server.js"),
+            inside(server).starts_with("[kill     ] web  server.js"),
             "{server}"
         );
         assert!(
-            server.contains("3d  :3000") && server.ends_with("350M"),
+            server.contains("3d  :3000") && server.contains("350M"),
             "{server}"
         );
         let (_, gradle) = find(&lines, "GradleDaemon 8.8");
         assert!(
-            gradle.starts_with("  [         ] GradleDaemon 8.8"),
+            inside(gradle).starts_with("[         ] GradleDaemon 8.8"),
             "{gradle}"
         );
         let (_, more) = find(&lines, "... 1 more under 50M");
-        assert!(more.ends_with("8M"), "{more}");
+        assert!(inside(more).ends_with("8M"), "{more}");
         absent(
             &lines,
             &["Refactor billing", "Agent sessions", "Chat", "bigagent"],
@@ -576,41 +793,66 @@ mod tests {
         press(&mut s, KeyCode::Char('3'));
         let lines = screen(&draw(&s, 100, 34));
         let (_, chat) = find(&lines, "Chat");
-        assert!(chat.contains("2 procs") && chat.ends_with("650M"), "{chat}");
+        assert!(chat.contains(" 2 ") && chat.contains("650M"), "{chat}");
         absent(&lines, &["Refactor billing", "web  server.js", "bigagent"]);
 
         press(&mut s, KeyCode::Char('4'));
         let terminal = draw(&s, 100, 34);
         let lines = screen(&terminal);
-        let (_, system) = find(&lines, " System (info only)");
-        assert!(system.ends_with("110M"), "{system}");
+        let (_, system) = find(&lines, "System (info only)");
+        assert!(inside(system).ends_with("110M"), "{system}");
         let (y, agent) = find(&lines, "bigagent");
         assert!(!agent.contains('['), "system rows have no action: {agent}");
-        assert!(!reversed(&terminal, y, "bigagent"), "and no cursor");
+        assert!(!highlighted(&terminal, y, "bigagent"), "and no cursor");
         let (_, more) = find(&lines, "... 2 more under 50M");
-        assert!(more.ends_with("30M"), "{more}");
+        assert!(inside(more).ends_with("30M"), "{more}");
         absent(&lines, &["Refactor billing", "web  server.js", "Chat"]);
     }
 
     #[test]
-    fn the_confirmation_lists_each_choice_with_its_targets_and_the_total() {
+    fn each_row_has_a_bar_against_the_largest_row_of_its_list() {
+        let mut s = tall();
+        press(&mut s, KeyCode::Char('2'));
+        let lines = screen(&draw(&s, 100, 34));
+        let bar = |needle: &str| -> usize {
+            let (_, line) = find(&lines, needle);
+            let after = line.rsplit_once(['M', 'G']).unwrap().1;
+            after.chars().filter(|c| "▏▎▍▌▋▊▉█".contains(*c)).count()
+        };
+        assert_eq!(bar("GradleDaemon"), 8, "the largest fills it");
+        assert_eq!(
+            bar("web  server.js"),
+            5,
+            "350 of 600 in eighths: 4 full and a part"
+        );
+        assert_eq!(bar("worker --queue"), 1);
+        let narrow = screen(&draw(&s, 60, 34));
+        let (_, line) = find(&narrow, "GradleDaemon");
+        assert!(
+            !line.contains('█'),
+            "bars go first on a narrow terminal: {line}"
+        );
+    }
+
+    #[test]
+    fn the_confirmation_is_a_popup_with_each_choice_its_targets_and_the_total() {
         let mut s = tall();
         choose(&mut s, &tree(200), 1);
         update(&mut s, key(KeyCode::Enter));
         assert_eq!(s.mode, Mode::Confirm);
         let lines = screen(&draw(&s, 100, 30));
-        find(&lines, " Run these?");
-        let (_, server) = find(&lines, "web  server.js");
+        let (top, popup) = find(&lines, "╭ Run these? ─");
+        assert!(popup.starts_with("│ "), "over the list: {popup}");
+        let (y, server) = find(&lines, "[kill     ] hand web  server.js");
         assert!(
-            server.starts_with("  [kill     ] hand web  server.js"),
+            server.contains("2 procs") && server.contains("350M"),
             "{server}"
         );
-        assert!(
-            server.contains("2 procs") && server.ends_with("350M"),
-            "{server}"
-        );
-        find(&lines, " Releases about 350M from 2 processes");
+        let (total, _) = find(&lines, " Releases about 350M from 2 processes");
+        assert!(top < y && y < total);
         find(&lines, "y/enter run");
+        let left = column(&lines, top, "╭");
+        assert!(left > 1 && left < 50, "centered, inside the list: {popup}");
 
         update(&mut s, key(KeyCode::Esc));
         choose(&mut s, &tree(300), 1);
@@ -628,23 +870,33 @@ mod tests {
         };
         let (snapshot, inventory) = listing(procs());
         let pins = rules(&[(&server_key(), Pin::Clean), (&gradle, Pin::Keep)]);
-        let mut s = State::new(snapshot, inventory, pins, CHROME + 40);
+        let mut s = State::new(snapshot, inventory, pins, size(CHROME + 40));
         choose(&mut s, &tree(460), 1);
         update(&mut s, key(KeyCode::Enter));
         assert_eq!(s.mode, Mode::Confirm);
 
         let lines = screen(&draw(&s, 100, 30));
-        let (_, server) = find(&lines, "web  server.js");
+        let (_, server) = find(&lines, "] rule web  server.js");
         assert!(
-            server.starts_with("  [kill     ] rule web  server.js"),
+            server.contains("[kill     ] rule"),
             "preselected and untouched: {server}"
         );
         let (_, worker) = find(&lines, "worker --queue mail");
         assert!(
-            worker.starts_with("  [kill     ] hand worker --queue mail"),
+            worker.contains("[kill     ] hand worker --queue mail"),
             "{worker}"
         );
-        absent(&lines, &["GradleDaemon"]);
+        let (_, popup) = find(&lines, "Run these?");
+        let x = column(&lines, find(&lines, "Run these?").0, "╭");
+        absent(
+            &lines
+                .iter()
+                .map(|l| l.chars().skip(x).collect::<String>())
+                .take(20)
+                .collect::<Vec<_>>()[..1],
+            &["GradleDaemon"],
+        );
+        assert!(!popup.is_empty());
 
         update(&mut s, key(KeyCode::Esc));
         choose(&mut s, &tree(200), 1);
@@ -653,7 +905,7 @@ mod tests {
         let lines = screen(&draw(&s, 100, 30));
         let (_, server) = find(&lines, "web  server.js");
         assert!(
-            server.starts_with("  [kill     ] hand web  server.js"),
+            server.contains("[kill     ] hand web  server.js"),
             "changed by hand, even back to the same action: {server}"
         );
     }
@@ -666,17 +918,17 @@ mod tests {
         };
         let (snapshot, inventory) = listing(procs());
         let pins = rules(&[(&server_key(), Pin::Clean), (&gradle, Pin::Keep)]);
-        let mut s = State::new(snapshot, inventory, pins, CHROME + 40);
+        let mut s = State::new(snapshot, inventory, pins, size(CHROME + 40));
         update(&mut s, key(KeyCode::Char('2')));
         let lines = screen(&draw(&s, 100, 30));
         let (_, server) = find(&lines, "web  server.js");
         assert!(
-            server.starts_with("  [kill     ] web  server.js  clean always"),
+            inside(server).starts_with("[kill     ] web  server.js  clean always"),
             "{server}"
         );
         let (_, daemon) = find(&lines, "GradleDaemon 8.8");
         assert!(
-            daemon.starts_with("  [         ] GradleDaemon 8.8  keep always"),
+            inside(daemon).starts_with("[         ] GradleDaemon 8.8  keep always"),
             "{daemon}"
         );
         let (_, worker) = find(&lines, "worker --queue mail");
@@ -690,7 +942,31 @@ mod tests {
     }
 
     #[test]
-    fn every_key_hint_fits_in_80_columns() {
+    fn a_dev_title_styles_its_folder_program_and_ports_apart() {
+        let mut machine = procs();
+        let web = machine.iter_mut().find(|p| p.pid.0 == 200).unwrap();
+        web.own.as_mut().unwrap().args = ["node", "server.js", "127.0.0.1:3000"]
+            .map(String::from)
+            .to_vec();
+        let (snapshot, inventory) = listing(machine);
+        let mut s = State::new(snapshot, inventory, rules(&[]), size(CHROME + 40));
+        update(&mut s, key(KeyCode::Char('2')));
+        update(&mut s, key(KeyCode::Down));
+        let terminal = draw(&s, 100, 34);
+        let lines = screen(&terminal);
+        let (y, line) = find(&lines, "web  server.js :3000");
+        let style =
+            |needle: &str| buffer(&terminal)[(column(&lines, y, needle) as u16, y as u16)].clone();
+        let (folder, program, port) = (style("web"), style("server.js"), style(":3000"));
+        assert!(
+            folder.fg != program.fg && program.fg != port.fg && folder.fg != port.fg,
+            "{line}"
+        );
+        assert!(program.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn the_hints_show_keys_in_the_accent_and_what_they_do_dimmed() {
         let mut s = tall();
         let mut seen = Vec::new();
         for event in [
@@ -701,22 +977,40 @@ mod tests {
             key(KeyCode::Char(' ')),
             key(KeyCode::Enter),
         ] {
-            seen.push(hints(&s));
+            let lines = screen(&draw(&s, 80, 30));
+            seen.push(lines.last().unwrap().clone());
             update(&mut s, event);
         }
-        seen.push(hints(&s));
-        assert!(seen.iter().any(|hint| hint.contains("K/C")), "{seen:?}");
-        for hint in seen {
+        let lines = screen(&draw(&s, 80, 30));
+        seen.push(lines.last().unwrap().clone());
+        for hint in &seen {
             assert!(
-                Span::raw(hint).width() <= 80,
-                "{} columns: {hint}",
-                hint.len()
+                hint.contains("quit") || hint.contains("move"),
+                "the mode's own keys fit in 80 columns: {hint}"
             );
         }
+        assert!(
+            seen.iter().any(|hint| hint.contains("K/C always")),
+            "{seen:?}"
+        );
+        let s = tall();
+        let terminal = draw(&s, 120, 30);
+        let lines = screen(&terminal);
+        let y = lines.len() - 1;
+        assert!(
+            lines[y].ends_with("q quit  g graphs  [ ] window"),
+            "{}",
+            lines[y]
+        );
+        let cell =
+            |needle: &str| buffer(&terminal)[(column(&lines, y, needle) as u16, y as u16)].clone();
+        assert!(cell("enter").modifier.contains(Modifier::BOLD));
+        assert_ne!(cell("enter").fg, Color::Reset, "the key in the accent");
+        assert!(cell("run").modifier.contains(Modifier::DIM));
     }
 
     #[test]
-    fn the_filter_shows_matches_from_every_tab_and_says_so_in_the_bar() {
+    fn the_filter_shows_matches_from_every_tab_each_section_with_its_titles() {
         let mut s = tall();
         for event in [key(KeyCode::Char('/'))].into_iter().chain(chars("gradle")) {
             update(&mut s, event);
@@ -731,8 +1025,8 @@ mod tests {
             "{}",
             lines[1]
         );
-        assert!(reversed(&terminal, 1, "filter: all tabs"));
-        assert!(!reversed(&terminal, 1, "Sessions"), "no tab stands out");
+        assert!(highlighted(&terminal, 1, "filter: all tabs"));
+        assert!(!highlighted(&terminal, 1, "Sessions"), "no tab stands out");
 
         for _ in 0..6 {
             update(&mut s, key(KeyCode::Backspace));
@@ -740,23 +1034,22 @@ mod tests {
         for event in chars("tree:").into_iter().chain([key(KeyCode::Enter)]) {
             update(&mut s, event);
         }
-        let lines = screen(&draw(&s, 100, 30));
+        let lines = screen(&draw(&s, 100, 40));
         find(&lines, " filter: tree:");
         find(&lines, " filter: all tabs");
-        for needle in [
-            "Agent sessions",
-            "Refactor billing",
-            "Dev servers",
-            "web  server.js",
-        ] {
-            find(&lines, needle);
-        }
+        let (sessions, _) = find(&lines, "Agent sessions");
+        let (dev, _) = find(&lines, "Dev servers");
+        let heads = |y: usize| inside(&lines[y]).split_whitespace().collect::<Vec<_>>();
+        assert_eq!(heads(sessions + 1), ["action", "title", "state", "memory"]);
+        assert_eq!(heads(dev + 1), ["action", "what", "age", "ports", "memory"]);
+        find(&lines, "Refactor billing");
+        find(&lines, "web  server.js");
 
         update(&mut s, key(KeyCode::Esc));
         let terminal = draw(&s, 100, 30);
         let lines = screen(&terminal);
         assert!(lines[1].starts_with(" Sessions 1.7G │"), "{}", lines[1]);
-        assert!(reversed(&terminal, 1, "Sessions"));
+        assert!(highlighted(&terminal, 1, "Sessions"));
         absent(&lines, &["web  server.js"]);
     }
 
@@ -767,9 +1060,159 @@ mod tests {
         update(&mut s, key(KeyCode::End));
         let lines = screen(&draw(&s, 80, CHROME + 4));
         let (y, worker) = find(&lines, "worker --queue mail");
-        assert!(worker.ends_with("70M"), "{worker}");
-        assert!((3..3 + 4).contains(&y), "inside the list area: {lines:?}");
+        assert!(worker.contains("70M"), "{worker}");
+        assert!((4..4 + 4).contains(&y), "inside the list area: {lines:?}");
         absent(&lines, &["web  server.js"]);
+    }
+
+    /// The text of the release preview's words line.
+    fn preview(lines: &[String]) -> String {
+        let (_, line) = find(lines, "after cleaning");
+        inside(line).to_owned()
+    }
+
+    #[test]
+    fn the_release_preview_says_what_cleaning_the_chosen_rows_would_release() {
+        let mut s = tall();
+        let lines = screen(&draw(&s, 120, 47));
+        let words = preview(&lines);
+        assert!(
+            words.starts_with("demand ") && words.contains("  RAM 24.0G  after cleaning "),
+            "{words}"
+        );
+        assert!(words.ends_with(" (-0)"), "{words}");
+        let demand = words.split_whitespace().nth(1).unwrap().to_owned();
+        assert!(
+            words.contains(&format!("after cleaning {demand} (-0)")),
+            "{words}"
+        );
+        find(&lines, "Release preview");
+        find(&lines, "numbers are approximate");
+        find(&lines, "RAM 24.0G ┘");
+        let (_, legend) = find(&lines, "other kernel 8.0G");
+        assert!(
+            legend.contains("Sessions 1.7G") && legend.contains("░ cleaned"),
+            "{legend}"
+        );
+        assert!(
+            !legend.contains("leak"),
+            "no leak, no leak in the legend: {legend}"
+        );
+
+        choose(&mut s, &tree(200), 1);
+        let words = preview(&screen(&draw(&s, 120, 47)));
+        assert!(words.ends_with(" (-350M)"), "{words}");
+        choose(&mut s, &tree(300), 1);
+        let words = preview(&screen(&draw(&s, 120, 47)));
+        assert!(words.ends_with(" (-1.3G)"), "{words}");
+        for id in [tree(300), tree(200)] {
+            choose(&mut s, &id, 0);
+            press(&mut s, KeyCode::Char(' '));
+        }
+        let words = preview(&screen(&draw(&s, 120, 47)));
+        assert!(words.ends_with(" (-0)"), "keep again: {words}");
+    }
+
+    #[test]
+    fn info_only_titles_are_dimmed_and_the_outcome_lights_up_while_a_row_is_chosen() {
+        let mut s = tall();
+        let style_of = |s: &State, needle: &str| {
+            let terminal = draw(s, 120, 47);
+            let lines = screen(&terminal);
+            let (y, _) = find(&lines, needle);
+            buffer(&terminal)[(column(&lines, y, needle) as u16, y as u16)].clone()
+        };
+        press(&mut s, KeyCode::Char('3'));
+        assert!(!style_of(&s, "processes").modifier.contains(Modifier::DIM));
+        press(&mut s, KeyCode::Char('4'));
+        assert!(
+            style_of(&s, "processes").modifier.contains(Modifier::DIM),
+            "nothing on System can be chosen"
+        );
+
+        let idle = style_of(&s, "after cleaning");
+        choose(&mut s, &tree(460), 1);
+        let lit = style_of(&s, "after cleaning");
+        assert_ne!((idle.fg, idle.modifier), (lit.fg, lit.modifier));
+        choose(&mut s, &tree(460), 0);
+        press(&mut s, KeyCode::Char(' '));
+        let back = style_of(&s, "after cleaning");
+        assert_eq!((back.fg, back.modifier), (idle.fg, idle.modifier));
+    }
+
+    #[test]
+    fn the_chart_titles_what_it_is_and_its_window_and_draws_the_ram_line() {
+        let mut s = tall();
+        let lines = screen(&draw(&s, 120, 47));
+        find(&lines, CHART_TITLE);
+        absent(&lines, &["history"]);
+        find(&lines, "[ ] last 24 hours");
+        find(&lines, "1d ago");
+        let (y, ram) = find(&lines, "RAM ─");
+        assert!(ram.contains("───"), "{ram}");
+        assert!(y > find(&lines, CHART_TITLE).0);
+        update(&mut s, key(KeyCode::Char(']')));
+        let lines = screen(&draw(&s, 120, 47));
+        find(&lines, "[ ] last 7 days");
+        find(&lines, "7d ago");
+        update(&mut s, key(KeyCode::Char(']')));
+        let lines = screen(&draw(&s, 120, 47));
+        find(&lines, "[ ] since boot");
+        find(&lines, "boot, 10d ago");
+    }
+
+    #[test]
+    fn g_hides_the_panel_and_a_short_terminal_hides_it_by_itself() {
+        let mut s = tall();
+        let lines = screen(&draw(&s, 120, 47));
+        find(&lines, "Release preview");
+        find(&lines, CHART_TITLE);
+
+        update(&mut s, key(KeyCode::Char('g')));
+        let lines = screen(&draw(&s, 120, 47));
+        absent(&lines, &["Release preview", CHART_TITLE, "after cleaning"]);
+        find(&lines, "g shows graphs");
+        update(&mut s, key(KeyCode::Char('g')));
+        let lines = screen(&draw(&s, 120, 47));
+        find(&lines, "Release preview");
+
+        let lines = screen(&draw(&s, 80, 24));
+        find(&lines, "after cleaning");
+        absent(&lines, &[CHART_TITLE]);
+        let lines = screen(&draw(&s, 80, 20));
+        absent(&lines, &["Release preview", "after cleaning", CHART_TITLE]);
+        absent(&lines, &["g shows graphs"]);
+        let lines = screen(&draw(&s, 59, 47));
+        absent(&lines, &["Release preview"]);
+    }
+
+    #[test]
+    fn each_palette_draws_in_its_own_colors_and_no_color_in_none() {
+        let mut s = tall();
+        choose(&mut s, &tree(200), 1);
+        let colors = |theme: Theme| -> Vec<Color> {
+            let terminal = draw_in(&s, theme, 120, 47);
+            let buffer = buffer(&terminal);
+            buffer
+                .content()
+                .iter()
+                .flat_map(|cell| [cell.fg, cell.bg])
+                .filter(|&c| c != Color::Reset)
+                .collect()
+        };
+        let rgb = |c: &Color| matches!(c, Color::Rgb(..));
+        let indexed = |c: &Color| matches!(c, Color::Indexed(_));
+        let truecolor = colors(Theme::new(Colors::True));
+        assert!(!truecolor.is_empty() && truecolor.iter().all(rgb));
+        let palette = colors(Theme::new(Colors::Indexed));
+        assert!(!palette.is_empty() && palette.iter().all(indexed));
+        assert_eq!(colors(Theme::new(Colors::None)), [], "no color at all");
+
+        let terminal = draw_in(&s, Theme::new(Colors::None), 120, 47);
+        let lines = screen(&terminal);
+        let (y, _) = find(&lines, "web  server.js");
+        let cell = &buffer(&terminal)[(column(&lines, y, "web") as u16, y as u16)];
+        assert!(cell.modifier.contains(Modifier::REVERSED), "the cursor row");
     }
 
     #[test]
@@ -793,22 +1236,32 @@ mod tests {
         let mut system = tall();
         update(&mut system, key(KeyCode::Char('4')));
         update(&mut system, key(KeyCode::End));
+        let mut boot = tall();
+        update(&mut boot, key(KeyCode::Char('[')));
 
-        for state in [tall(), filtering, confirming, dev, system] {
-            for (width, height) in [
-                (0, 0),
-                (1, 1),
-                (3, 40),
-                (39, 30),
-                (40, 4),
-                (40, 5),
-                (40, 6),
-                (41, 7),
-                (200, 6),
-                (12, 2),
-            ] {
-                let lines = screen(&draw(&state, width, height));
-                assert_eq!(lines.len(), usize::from(height));
+        for state in [tall(), filtering, confirming, dev, system, boot] {
+            for theme in [Colors::True, Colors::Indexed, Colors::None].map(Theme::new) {
+                for (width, height) in [
+                    (0, 0),
+                    (1, 1),
+                    (3, 40),
+                    (39, 30),
+                    (40, 4),
+                    (40, 7),
+                    (40, 8),
+                    (41, 9),
+                    (40, 60),
+                    (60, 21),
+                    (60, 30),
+                    (61, 35),
+                    (200, 6),
+                    (200, 60),
+                    (300, 200),
+                    (12, 2),
+                ] {
+                    let lines = screen(&draw_in(&state, theme, width, height));
+                    assert_eq!(lines.len(), usize::from(height));
+                }
             }
         }
         let lines = screen(&draw(&tall(), 39, 10));

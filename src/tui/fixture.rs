@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Size;
 
 use crate::inventory;
 use crate::model::{
@@ -269,10 +270,15 @@ pub fn server_key() -> ItemKey {
     }
 }
 
+/// A terminal 100 columns wide and `rows` lines tall.
+pub fn size(rows: u16) -> Size {
+    Size::new(100, rows)
+}
+
 /// The machine on a terminal `rows` lines tall, under `rules(&[])`.
 pub fn state(rows: u16) -> State {
     let (snapshot, inventory) = listing(procs());
-    State::new(snapshot, inventory, rules(&[]), rows)
+    State::new(snapshot, inventory, rules(&[]), size(rows))
 }
 
 pub fn tall() -> State {

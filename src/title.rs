@@ -31,12 +31,38 @@ const CODE_OPTIONS: &[&str] = &["-c", "-e", "--eval"];
 const RUN_OPTIONS: &[&str] = &["-m", "-jar"];
 const LOCAL_HOSTS: &[&str] = &["0.0.0.0", "127.0.0.1", "localhost", "[::]", "[::1]"];
 
-/// The title a row shows: `dev_title` for a dev process tree, the
+/// What a piece of a title is, so the screen can tell the pieces apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Folder,
+    Program,
+    Arg,
+    /// A local listening address, as `:8000`.
+    Port,
+    /// The spaces between the other pieces.
+    Gap,
+}
+
+/// The title a row shows: `dev_parts` joined for a dev process tree, the
 /// inventory's title for everything else.
 pub fn title<'a>(item: &'a Item, snapshot: &Snapshot) -> Cow<'a, str> {
+    match title_parts(item, snapshot) {
+        Parts::Plain(title) => Cow::Borrowed(title),
+        Parts::Dev(parts) => Cow::Owned(join(&parts)),
+    }
+}
+
+/// `title` in pieces.
+pub enum Parts<'a> {
+    Plain(&'a str),
+    /// Joined, the pieces are `title`'s text.
+    Dev(Vec<(Role, String)>),
+}
+
+pub fn title_parts<'a>(item: &'a Item, snapshot: &Snapshot) -> Parts<'a> {
     let (Kind::DevServer | Kind::Daemon | Kind::Other, ItemId::Tree(root)) = (item.kind, &item.id)
     else {
-        return Cow::Borrowed(&item.title);
+        return Parts::Plain(&item.title);
     };
     let args = snapshot
         .procs
@@ -45,29 +71,59 @@ pub fn title<'a>(item: &'a Item, snapshot: &Snapshot) -> Cow<'a, str> {
         .filter(|own| own.start == root.start && !own.args.is_empty())
         .map(|own| own.args.as_slice());
     match args {
-        Some(args) => Cow::Owned(dev_title(item.cwd.as_deref(), &snapshot.home, args)),
-        None => Cow::Borrowed(&item.title),
+        Some(args) => Parts::Dev(dev_parts(item.cwd.as_deref(), &snapshot.home, args)),
+        None => Parts::Plain(&item.title),
     }
 }
 
-/// What a person knows a dev process by: the last folder of its working
-/// directory, then the program and the arguments that say what it runs. The
-/// folder is left out when it is `/` or home, or when the command already
-/// names it.
-pub fn dev_title(cwd: Option<&Path>, home: &Path, args: &[String]) -> String {
-    let command = dev_command(args);
+/// What a person knows a dev process by, in pieces: the last folder of its
+/// working directory and two spaces, then `dev_command`'s words one space
+/// apart. The folder is left out when it is `/` or home, or when the
+/// command already names it.
+pub fn dev_parts(cwd: Option<&Path>, home: &Path, args: &[String]) -> Vec<(Role, String)> {
+    let words = command(args);
     let folder = cwd
         .filter(|&dir| dir != home)
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy())
-        .filter(|name| !command.split(' ').any(|word| word == name));
-    match folder {
-        Some(folder) => format!("{folder}  {command}"),
-        None => command,
+        .filter(|name| {
+            !words
+                .iter()
+                .flat_map(|w| w.split(' '))
+                .any(|word| word == name)
+        });
+    let mut parts = Vec::new();
+    if let Some(folder) = folder {
+        parts.push((Role::Folder, folder.into_owned()));
+        parts.push((Role::Gap, "  ".to_owned()));
     }
+    for (at, word) in words.into_iter().enumerate() {
+        let role = if at == 0 {
+            Role::Program
+        } else if is_port(&word) {
+            Role::Port
+        } else {
+            Role::Arg
+        };
+        if at > 0 {
+            parts.push((Role::Gap, " ".to_owned()));
+        }
+        parts.push((role, word));
+    }
+    parts
 }
 
-/// The program and the arguments that say what it runs: `dev_title` without
+fn join(parts: &[(Role, String)]) -> String {
+    parts.iter().map(|(_, text)| text.as_str()).collect()
+}
+
+/// What `word` makes of a local listening address.
+fn is_port(word: &str) -> bool {
+    word.strip_prefix(':')
+        .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The program and the arguments that say what it runs: the title without
 /// its folder.
 pub fn dev_command(args: &[String]) -> String {
     command(args).join(" ")
@@ -153,7 +209,69 @@ fn squash(text: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::dev_title;
+    use super::{Role, dev_command, dev_parts, join};
+
+    fn dev_title(cwd: Option<&Path>, home: &Path, args: &[String]) -> String {
+        join(&dev_parts(cwd, home, args))
+    }
+
+    #[test]
+    fn the_parts_join_into_the_title_and_name_folder_program_and_ports() {
+        let args = |args: &[&str]| -> Vec<String> { args.iter().map(|a| a.to_string()).collect() };
+        let home = Path::new("/home/u");
+        let server = args(&["/usr/bin/python3", "manage.py", "runserver", "0.0.0.0:8000"]);
+        let parts = dev_parts(Some(Path::new("/home/u/shop")), home, &server);
+        assert_eq!(
+            parts
+                .iter()
+                .map(|(role, text)| (*role, text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (Role::Folder, "shop"),
+                (Role::Gap, "  "),
+                (Role::Program, "manage.py"),
+                (Role::Gap, " "),
+                (Role::Arg, "runserver"),
+                (Role::Gap, " "),
+                (Role::Port, ":8000"),
+            ]
+        );
+        for (cwd, args, title) in [
+            (
+                Some("/home/u/shop"),
+                server,
+                "shop  manage.py runserver :8000",
+            ),
+            (
+                Some("/tmp/x"),
+                args(&["python3", "-c", "x = 1  # :1"]),
+                "python3 -c x = 1 # :1",
+            ),
+            (
+                None,
+                args(&["/home/u/bin/worker", "--queue", "mail"]),
+                "worker --queue mail",
+            ),
+            (
+                Some("/srv/api"),
+                args(&["java", "-jar", "/srv/api/api.jar"]),
+                "api  api.jar",
+            ),
+        ] {
+            let cwd = cwd.map(Path::new);
+            let parts = dev_parts(cwd, home, &args);
+            let text = |parts: &[(Role, String)]| -> String {
+                parts.iter().map(|(_, t)| t.as_str()).collect()
+            };
+            assert_eq!(text(&parts), title);
+            assert_eq!(dev_title(cwd, home, &args), title);
+            let command = match parts[0].0 {
+                Role::Folder => &parts[2..],
+                _ => &parts[..],
+            };
+            assert_eq!(text(command), dev_command(&args), "the key's text");
+        }
+    }
 
     fn title(cwd: &str, args: &[&str]) -> String {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
