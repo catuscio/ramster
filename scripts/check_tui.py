@@ -149,6 +149,15 @@ def main():
     check("cancel then quit exits 0", code == 0, "exit %r" % code)
     check("cancel signals nothing", alive(target))
 
+    # 3b. tabs: a choice made through the filter survives clearing it and switching tabs
+    code, out = drive([(b"/" + token.encode() + b"\r", 0.8), (b" ", 0.5), (b"\x1b", 0.5),
+                       (b"\t", 0.4), (b"\t", 0.4), (b"\x1b[Z", 0.4), (b"3", 0.4), (b"1", 0.4),
+                       (b"\r", 0.8), (b"y", 1.0)])
+    check("tab bar is drawn", all(name in out for name in (b"Sessions", b"Dev", b"Apps", b"System")))
+    check("choice survives tab switches, exit 0", code == 0, "exit %r" % code)
+    check("process chosen before switching ended", not alive(target), "pid %d" % target)
+    check("its outcome line is printed", "tree:%d@" % target in after_tui(out))
+
     # 4. the current session's row refuses every change
     items = json.loads(subprocess.run([BIN, "list", "--json"], capture_output=True, text=True).stdout)["items"]
     mine = [i for i in items if i["kind"] == "agent_session" and i.get("protected") == "current_session"]
