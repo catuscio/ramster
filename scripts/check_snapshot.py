@@ -35,6 +35,9 @@ def main():
     try:
         wait_port(port, True)
 
+        # macOS checks a freshly built binary on its first launch, which takes a few
+        # hundred ms and is not the snapshot's own time, so one run comes first.
+        subprocess.run([BIN, "snapshot", "--json"], capture_output=True)
         t0 = time.time()
         run = subprocess.run([BIN, "snapshot", "--json"], capture_output=True, text=True)
         elapsed = time.time() - t0
