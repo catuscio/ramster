@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -11,7 +13,7 @@ pub struct Pid(pub i32);
 #[serde(transparent)]
 pub struct StartTime(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct ProcKey {
     pub pid: Pid,
     pub start: StartTime,
@@ -63,7 +65,8 @@ pub struct Zone {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
-    pub taken_at: u64,
+    pub taken_at_ms: u64,
+    pub home: PathBuf,
     pub me: Pid,
     #[serde(with = "procs_by_pid")]
     pub procs: HashMap<Pid, Proc>,
@@ -104,7 +107,8 @@ mod procs_by_pid {
                 own: None,
             };
             let snap = Snapshot {
-                taken_at: 7,
+                taken_at_ms: 7,
+                home: "/home/u".into(),
                 me: Pid(42),
                 procs: [proc(300), proc(2), proc(41)]
                     .into_iter()
@@ -142,17 +146,20 @@ mod procs_by_pid {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Declared in display order: `list` sorts and sections by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     AgentSession,
-    Daemon,
     DevServer,
-    App,
+    Daemon,
     Other,
+    App,
     System,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     Keep,
     Kill,
@@ -173,26 +180,98 @@ impl Kind {
     }
 }
 
+/// The text form (`tree:<pid>@<start>`, `app:<bundle>`, `group:<name>`) is what
+/// `list` prints and `apply` takes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ItemId {
     Tree(ProcKey),
     App(String),
+    Group(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl fmt::Display for ItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ItemId::Tree(key) => write!(f, "tree:{}@{}", key.pid.0, key.start.0),
+            ItemId::App(bundle) => write!(f, "app:{bundle}"),
+            ItemId::Group(name) => write!(f, "group:{name}"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BadItemId(pub String);
+
+impl fmt::Display for BadItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} is not an item id (tree:<pid>@<start>, app:<bundle>, group:<name>)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for BadItemId {}
+
+impl FromStr for ItemId {
+    type Err = BadItemId;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bad = || BadItemId(text.to_owned());
+        let (scheme, rest) = text
+            .split_once(':')
+            .filter(|(_, rest)| !rest.is_empty())
+            .ok_or_else(bad)?;
+        match scheme {
+            "tree" => {
+                let (pid, start) = rest.split_once('@').ok_or_else(bad)?;
+                Ok(ItemId::Tree(ProcKey {
+                    pid: Pid(pid.parse().map_err(|_| bad())?),
+                    start: StartTime(start.parse().map_err(|_| bad())?),
+                }))
+            }
+            "app" => Ok(ItemId::App(rest.to_owned())),
+            "group" => Ok(ItemId::Group(rest.to_owned())),
+            _ => Err(bad()),
+        }
+    }
+}
+
+impl Serialize for ItemId {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Protected {
     CurrentSession,
     NotOurs,
 }
 
-#[derive(Clone, Debug)]
+/// What Claude Code records about a running session. Times are epoch seconds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AgentMeta {
+    pub session_id: Option<String>,
+    pub status: Option<String>,
+    pub status_since: Option<u64>,
+    pub last_message_at: Option<u64>,
+    pub title: Option<String>,
+}
+
+/// `host`, `tty` and `cwd` describe the root of a process tree; app and
+/// group buckets have none.
+#[derive(Clone, Debug, Serialize)]
 pub struct Item {
     pub id: ItemId,
     pub kind: Kind,
     pub title: String,
     pub footprint: Bytes,
     pub members: Vec<ProcKey>,
-    pub host: String,
+    pub host: Option<String>,
+    pub tty: Option<String>,
     pub age_secs: u64,
     pub idle_secs: Option<u64>,
     pub cpu_pct: f32,
@@ -200,4 +279,22 @@ pub struct Item {
     pub cwd: Option<PathBuf>,
     pub protected: Option<Protected>,
     pub preselected: Action,
+    pub agent: Option<AgentMeta>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Leak {
+    pub zone: String,
+    pub bytes: Bytes,
+    pub bytes_per_day: Bytes,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Inventory {
+    pub taken_at: u64,
+    pub host: Host,
+    pub uptime_secs: u64,
+    pub leak: Option<Leak>,
+    pub other_users_procs: usize,
+    pub items: Vec<Item>,
 }

@@ -16,9 +16,10 @@ use crate::model::{Pid, Snapshot};
 pub fn snapshot() -> Snapshot {
     let host = HostPort::new();
     Snapshot {
-        taken_at: SystemTime::now()
+        taken_at_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
+            .map_or(0, |d| d.as_millis() as u64),
+        home: std::env::home_dir().unwrap_or_default(),
         me: Pid(std::process::id() as i32),
         procs: procs::read(),
         host: host::read(host.0),

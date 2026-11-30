@@ -1,0 +1,993 @@
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use crate::model::{
+    Action, AgentMeta, Bytes, Inventory, Item, ItemId, Kind, Leak, OwnProc, Pid, Proc, ProcKey,
+    Protected, Snapshot, Zone,
+};
+
+const TRANSPARENT: &[&str] = &[
+    "zsh", "bash", "sh", "fish", "dash", "tcsh", "ksh", "login", "sudo", "env", "nohup", "script",
+    "tmux", "screen",
+];
+const MUX: &[&str] = &["tmux", "screen"];
+const BACKGROUND_PREFIXES: &[&str] = &[
+    "/System/",
+    "/usr/libexec/",
+    "/usr/sbin/",
+    "/usr/bin/",
+    "/sbin/",
+    "/bin/",
+    "/Library/",
+];
+const PACKAGE_PREFIXES: &[&str] = &["/opt/homebrew/", "/usr/local/"];
+const DAEMON_MARKERS: &[&str] = &["GradleDaemon", "KotlinCompileDaemon"];
+const LEAK_ZONES: &[&str] = &["data.kalloc.1024", "data_shared.kalloc.1024"];
+const LEAK_FLOOR: u64 = 1 << 30;
+const DAY_SECS: u64 = 86_400;
+
+pub fn build(
+    now: &Snapshot,
+    prev: Option<&Snapshot>,
+    agents: &HashMap<Pid, AgentMeta>,
+) -> Inventory {
+    let tree = Tree::new(now);
+    let (units, loose) = tree.group();
+    let taken_at = now.taken_at_ms / 1000;
+    let ctx = Ctx {
+        now,
+        prev,
+        agents,
+        taken_at,
+        home: now.home.to_string_lossy(),
+        mine: tree.ancestors(now.me).into_iter().collect(),
+        tree: &tree,
+    };
+    let mut items: Vec<Item> = units.iter().filter_map(|u| ctx.tree_item(u)).collect();
+    items.extend(ctx.bucket_items(&loose));
+    items.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then(b.footprint.cmp(&a.footprint))
+            .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
+    });
+
+    let my_uid = now.procs.get(&now.me).map(|p| p.uid);
+    let uptime_secs = taken_at.saturating_sub(now.host.boot_time);
+    Inventory {
+        taken_at,
+        host: now.host.clone(),
+        uptime_secs,
+        leak: leak(now, uptime_secs),
+        other_users_procs: now.procs.values().filter(|p| Some(p.uid) != my_uid).count(),
+        items,
+    }
+}
+
+pub fn is_claude(p: &Proc, home: &Path) -> bool {
+    classify(p, &home.to_string_lossy()).0 == Class::Claude
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Claude,
+    App,
+    Shell,
+    Dev,
+    System,
+}
+
+/// ram.py's `classify`: the class, and the label that names an app or system bucket.
+fn classify(p: &Proc, home: &str) -> (Class, String) {
+    if p.pid == Pid(0) {
+        return (Class::System, "kernel_task".to_owned());
+    }
+    let path = exe_path(p);
+    let base = basename(&path);
+    let shown = Some(basename(comm(p)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base);
+    let bundle = app_bundle(&path)
+        .filter(|_| !PACKAGE_PREFIXES.iter().any(|pre| path.starts_with(pre)))
+        .filter(|b| !is_interpreter(b));
+    let (class, label) = match bundle {
+        None if [base, shown]
+            .iter()
+            .any(|n| matches!(*n, "claude" | "claude.exe")) =>
+        {
+            (Class::Claude, "claude")
+        }
+        Some(bundle) => (Class::App, bundle),
+        None if TRANSPARENT.contains(&base) => (Class::Shell, base),
+        None if is_interpreter(base) => (Class::Dev, shown),
+        None if is_background(&path, home) => (Class::System, base),
+        None => (Class::Dev, shown),
+    };
+    (class, label.to_owned())
+}
+
+/// ram.py's `comm`: `ps` prints argv[0], or the kernel's short name when argv is unreadable.
+fn comm(p: &Proc) -> &str {
+    p.own
+        .as_ref()
+        .and_then(|o| o.args.first())
+        .filter(|a| !a.is_empty())
+        .map_or(p.comm.as_str(), String::as_str)
+}
+
+fn exe_path(p: &Proc) -> Cow<'_, str> {
+    match &p.path {
+        Some(path) => path.to_string_lossy(),
+        None => Cow::Borrowed(comm(p)),
+    }
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .trim_start_matches('-')
+}
+
+/// The first `/<name>.app/` in the path.
+fn app_bundle(path: &str) -> Option<&str> {
+    let parts: Vec<&str> = path.split('/').collect();
+    parts
+        .get(1..parts.len().saturating_sub(1))?
+        .iter()
+        .find_map(|part| part.strip_suffix(".app").filter(|name| !name.is_empty()))
+}
+
+fn is_interpreter(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    match name.strip_prefix("python") {
+        Some(version) => version.chars().all(|c| c.is_ascii_digit() || c == '.'),
+        None => ["node", "java", "ruby", "perl", "php", "bun", "deno"].contains(&name.as_str()),
+    }
+}
+
+fn is_background(path: &str, home: &str) -> bool {
+    BACKGROUND_PREFIXES.iter().any(|pre| path.starts_with(pre))
+        || path.starts_with(&format!("{home}/Library/"))
+}
+
+/// A `codex` executable, or an interpreter running a `codex` script (the npm install).
+fn is_codex(p: &Proc) -> bool {
+    let path = exe_path(p);
+    let mut program = basename(&path);
+    if is_interpreter(program) {
+        program = p
+            .own
+            .as_ref()
+            .and_then(|o| o.args.get(1))
+            .map_or("", |script| basename(script));
+    }
+    matches!(program, "codex" | "codex.js")
+}
+
+struct Node<'a> {
+    proc: &'a Proc,
+    class: Class,
+    label: String,
+}
+
+struct Tree<'a> {
+    nodes: HashMap<Pid, Node<'a>>,
+    kids: HashMap<Pid, Vec<Pid>>,
+    /// The order `ps -ax` lists processes in (no tty first, then by tty, then pid).
+    /// ram.py claims in this order, and it decides which of two nested dev roots wins.
+    order: Vec<Pid>,
+}
+
+struct Unit {
+    root: Pid,
+    claude: bool,
+    members: Vec<Pid>,
+}
+
+impl<'a> Tree<'a> {
+    fn new(snap: &'a Snapshot) -> Self {
+        let home = snap.home.to_string_lossy();
+        let tty = |p: &Proc| p.own.as_ref().and_then(|o| o.tty.clone());
+        let mut procs: Vec<&Proc> = snap.procs.values().collect();
+        procs.sort_by_cached_key(|p| (tty(p), p.pid));
+        let mut kids: HashMap<Pid, Vec<Pid>> = HashMap::new();
+        for p in &procs {
+            kids.entry(p.ppid).or_default().push(p.pid);
+        }
+        let nodes = procs
+            .iter()
+            .map(|&proc| {
+                let (class, label) = classify(proc, &home);
+                (proc.pid, Node { proc, class, label })
+            })
+            .collect();
+        Self {
+            nodes,
+            kids,
+            order: procs.iter().map(|p| p.pid).collect(),
+        }
+    }
+
+    fn class(&self, pid: Pid) -> Class {
+        self.nodes[&pid].class
+    }
+
+    /// `pid` first, then its parents up to the top of the table.
+    fn ancestors(&self, pid: Pid) -> Vec<Pid> {
+        let mut chain = Vec::new();
+        let mut cur = pid;
+        while let Some(node) = self.nodes.get(&cur) {
+            if chain.contains(&cur) {
+                break;
+            }
+            chain.push(cur);
+            cur = node.proc.ppid;
+        }
+        chain
+    }
+
+    /// Parents below launchd, nearest first.
+    fn parents(&self, pid: Pid) -> impl Iterator<Item = &Node<'a>> {
+        self.ancestors(pid)
+            .into_iter()
+            .skip(1)
+            .take_while(|p| p.0 > 1)
+            .map(|p| &self.nodes[&p])
+    }
+
+    /// `root` first, then its descendants breadth-first.
+    fn subtree(&self, root: Pid) -> Vec<Pid> {
+        let mut order = vec![root];
+        let mut seen = HashSet::from([root]);
+        let mut i = 0;
+        while let Some(&pid) = order.get(i) {
+            for &kid in self.kids.get(&pid).into_iter().flatten() {
+                if seen.insert(kid) {
+                    order.push(kid);
+                }
+            }
+            i += 1;
+        }
+        order
+    }
+
+    /// ram.py's `host_of`: the terminal app, tmux, or launchd that holds the tree.
+    fn host_of(&self, pid: Pid) -> String {
+        self.parents(pid)
+            .find(|n| MUX.contains(&n.label.as_str()) || n.class != Class::Shell)
+            .map_or_else(|| "launchd".to_owned(), |n| n.label.clone())
+    }
+
+    fn is_dev_root(&self, pid: Pid) -> bool {
+        self.parents(pid)
+            .find(|n| n.class != Class::Shell)
+            .is_none_or(|n| n.class != Class::Dev)
+    }
+
+    /// ram.py's units: Claude sessions own their whole tree, then dev roots own
+    /// what is left of theirs. Returns the units and the unclaimed processes.
+    fn group(&self) -> (Vec<Unit>, Vec<Pid>) {
+        let mut claimed = HashSet::new();
+        let mut units = Vec::new();
+        let sessions: Vec<Pid> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|&pid| {
+                self.class(pid) == Class::Claude
+                    && !self.ancestors(pid)[1..]
+                        .iter()
+                        .any(|&a| self.class(a) == Class::Claude)
+            })
+            .collect();
+        for root in sessions {
+            let members = self.claim(root, &mut claimed);
+            units.push(Unit {
+                root,
+                claude: true,
+                members,
+            });
+        }
+        let dev_roots: Vec<Pid> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|&pid| {
+                self.class(pid) == Class::Dev && !claimed.contains(&pid) && self.is_dev_root(pid)
+            })
+            .collect();
+        for root in dev_roots {
+            let members = self.claim(root, &mut claimed);
+            units.push(Unit {
+                root,
+                claude: false,
+                members,
+            });
+        }
+        let loose = self
+            .order
+            .iter()
+            .copied()
+            .filter(|pid| !claimed.contains(pid))
+            .collect();
+        (units, loose)
+    }
+
+    /// The part of `root`'s tree that no earlier unit holds.
+    fn claim(&self, root: Pid, claimed: &mut HashSet<Pid>) -> Vec<Pid> {
+        self.subtree(root)
+            .into_iter()
+            .filter(|&pid| claimed.insert(pid))
+            .collect()
+    }
+}
+
+/// A process whose footprint we can read: our own uid, not a zombie.
+#[derive(Clone, Copy)]
+struct Member<'a> {
+    pid: Pid,
+    own: &'a OwnProc,
+}
+
+struct Ctx<'a> {
+    now: &'a Snapshot,
+    prev: Option<&'a Snapshot>,
+    agents: &'a HashMap<Pid, AgentMeta>,
+    taken_at: u64,
+    home: Cow<'a, str>,
+    mine: HashSet<Pid>,
+    tree: &'a Tree<'a>,
+}
+
+impl Ctx<'_> {
+    fn measured(&self, pids: &[Pid]) -> Vec<Member<'_>> {
+        pids.iter()
+            .filter_map(|pid| {
+                let own = self.tree.nodes[pid].proc.own.as_ref()?;
+                Some(Member { pid: *pid, own })
+            })
+            .collect()
+    }
+
+    fn tree_item(&self, unit: &Unit) -> Option<Item> {
+        let root = self.tree.nodes[&unit.root].proc;
+        let own = root.own.as_ref()?;
+        let members = self.measured(&unit.members);
+        if members.is_empty() {
+            return None;
+        }
+        let ports = ports(&members);
+        let kind = if unit.claude || (own.tty.is_some() && is_codex(root)) {
+            Kind::AgentSession
+        } else if members.iter().any(|m| {
+            m.own
+                .args
+                .iter()
+                .any(|a| DAEMON_MARKERS.iter().any(|marker| a.contains(marker)))
+        }) {
+            Kind::Daemon
+        } else if ports.is_empty() {
+            Kind::Other
+        } else {
+            Kind::DevServer
+        };
+        let agent = unit
+            .claude
+            .then(|| self.agents.get(&root.pid).cloned())
+            .flatten();
+        let cwd = own
+            .cwd
+            .as_ref()
+            .map(|c| self.tilde_prefix(&c.to_string_lossy()));
+        let command = Some(short(&own.args, &self.home)).filter(|c| !c.is_empty());
+        let label = &self.tree.nodes[&root.pid].label;
+        let title = match kind {
+            Kind::AgentSession => agent
+                .as_ref()
+                .and_then(|a| a.title.as_deref())
+                .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|t| !t.is_empty())
+                .or(cwd)
+                .or(command),
+            _ => command,
+        }
+        .unwrap_or_else(|| label.clone());
+        let idle_since = agent.as_ref().and_then(|a| {
+            a.last_message_at.or(a
+                .status_since
+                .filter(|_| a.status.as_deref() == Some("idle")))
+        });
+        Some(Item {
+            id: ItemId::Tree(ProcKey {
+                pid: root.pid,
+                start: own.start,
+            }),
+            kind,
+            title,
+            footprint: footprint(&members),
+            members: keys(&members),
+            host: Some(self.tree.host_of(root.pid)),
+            tty: own.tty.clone(),
+            age_secs: self.taken_at.saturating_sub(own.start.0),
+            idle_secs: idle_since.map(|t| self.taken_at.saturating_sub(t)),
+            cpu_pct: self.cpu_pct(&members),
+            ports,
+            cwd: own.cwd.clone(),
+            protected: self
+                .touches_me(&members)
+                .then_some(Protected::CurrentSession),
+            preselected: Action::Keep,
+            agent,
+        })
+    }
+
+    /// Unclaimed processes, apps by bundle and the rest by name.
+    fn bucket_items(&self, loose: &[Pid]) -> Vec<Item> {
+        let mut buckets: HashMap<(Kind, &str), Vec<Member>> = HashMap::new();
+        for m in self.measured(loose) {
+            let node = &self.tree.nodes[&m.pid];
+            let kind = if node.class == Class::App {
+                Kind::App
+            } else {
+                Kind::System
+            };
+            buckets.entry((kind, &node.label)).or_default().push(m);
+        }
+        buckets
+            .into_iter()
+            .map(|((kind, label), members)| {
+                let oldest = members.iter().map(|m| m.own.start.0).min();
+                let protected = if self.touches_me(&members) {
+                    Some(Protected::CurrentSession)
+                } else {
+                    (kind == Kind::System).then_some(Protected::NotOurs)
+                };
+                Item {
+                    id: match kind {
+                        Kind::App => ItemId::App(label.to_owned()),
+                        _ => ItemId::Group(label.to_owned()),
+                    },
+                    kind,
+                    title: label.to_owned(),
+                    footprint: footprint(&members),
+                    members: keys(&members),
+                    host: None,
+                    tty: None,
+                    age_secs: oldest.map_or(0, |t| self.taken_at.saturating_sub(t)),
+                    idle_secs: None,
+                    cpu_pct: self.cpu_pct(&members),
+                    ports: ports(&members),
+                    cwd: None,
+                    protected,
+                    preselected: Action::Keep,
+                    agent: None,
+                }
+            })
+            .collect()
+    }
+
+    fn touches_me(&self, members: &[Member]) -> bool {
+        members.iter().any(|m| self.mine.contains(&m.pid))
+    }
+
+    /// CPU time the members used between the two snapshots, as a percentage of one core.
+    fn cpu_pct(&self, members: &[Member]) -> f32 {
+        let Some(prev) = self.prev else {
+            return 0.0;
+        };
+        let wall_ns = self.now.taken_at_ms.saturating_sub(prev.taken_at_ms) * 1_000_000;
+        if wall_ns == 0 {
+            return 0.0;
+        }
+        let used_ns: u64 = members
+            .iter()
+            .filter_map(|m| {
+                let before = prev.procs.get(&m.pid)?.own.as_ref()?;
+                (before.start == m.own.start)
+                    .then(|| m.own.cpu_time_ns.saturating_sub(before.cpu_time_ns))
+            })
+            .sum();
+        (used_ns as f64 / wall_ns as f64 * 100.0) as f32
+    }
+
+    fn tilde_prefix(&self, path: &str) -> String {
+        match path.strip_prefix(self.home.as_ref()) {
+            Some(rest) if !self.home.is_empty() => format!("~{rest}"),
+            _ => path.to_owned(),
+        }
+    }
+}
+
+/// ram.py's `short`: the command line with the home folder as `~`, cut in the middle.
+fn short(args: &[String], home: &str) -> String {
+    const HEAD: usize = 60;
+    const TAIL: usize = 100;
+    let mut text = args.join(" ").replace('\n', " ");
+    if !home.is_empty() {
+        text = text.replace(home, "~");
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= HEAD + TAIL + 5 {
+        return text;
+    }
+    let head: String = chars[..HEAD].iter().collect();
+    let tail: String = chars[chars.len() - TAIL..].iter().collect();
+    format!("{head} … {tail}")
+}
+
+fn footprint(members: &[Member]) -> Bytes {
+    Bytes(members.iter().map(|m| m.own.footprint.0).sum())
+}
+
+fn keys(members: &[Member]) -> Vec<ProcKey> {
+    members
+        .iter()
+        .map(|m| ProcKey {
+            pid: m.pid,
+            start: m.own.start,
+        })
+        .collect()
+}
+
+fn ports(members: &[Member]) -> Vec<u16> {
+    let mut ports: Vec<u16> = members
+        .iter()
+        .flat_map(|m| m.own.listen_ports.iter().copied())
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+fn leak(now: &Snapshot, uptime_secs: u64) -> Option<Leak> {
+    let size = |z: &Zone| z.elem_size.saturating_mul(z.in_use);
+    let zone = now
+        .zones
+        .iter()
+        .filter(|z| LEAK_ZONES.contains(&z.name.as_str()))
+        .max_by_key(|z| size(z))?;
+    let bytes = size(zone);
+    let per_day = bytes as u128 * DAY_SECS as u128 / uptime_secs.max(1) as u128;
+    (bytes >= LEAK_FLOOR).then(|| Leak {
+        zone: zone.name.clone(),
+        bytes: Bytes(bytes),
+        bytes_per_day: Bytes(per_day as u64),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use crate::model::{
+        AgentMeta, Bytes, Host, Inventory, Item, ItemId, Kind, OwnProc, Pid, Proc, ProcKey,
+        Protected, Snapshot, StartTime, Zone,
+    };
+
+    use super::build;
+
+    const NOW: u64 = 2_000_000_000;
+    const DAY: u64 = 86_400;
+    const MB: u64 = 1 << 20;
+
+    struct Spec {
+        pid: i32,
+        ppid: i32,
+        comm: &'static str,
+        path: Option<&'static str>,
+        args: &'static [&'static str],
+        tty: Option<&'static str>,
+        cwd: Option<&'static str>,
+        ports: &'static [u16],
+        mb: u64,
+    }
+
+    const fn spec(pid: i32, ppid: i32, path: &'static str, args: &'static [&'static str]) -> Spec {
+        Spec {
+            pid,
+            ppid,
+            comm: "",
+            path: Some(path),
+            args,
+            tty: None,
+            cwd: None,
+            ports: &[],
+            mb: 10,
+        }
+    }
+
+    fn mine(s: Spec) -> Proc {
+        let base = s.path.or(s.args.first().copied()).unwrap_or_default();
+        Proc {
+            pid: Pid(s.pid),
+            ppid: Pid(s.ppid),
+            uid: 501,
+            comm: if s.comm.is_empty() {
+                base.rsplit('/').next().unwrap()
+            } else {
+                s.comm
+            }
+            .into(),
+            path: s.path.map(PathBuf::from),
+            own: Some(OwnProc {
+                start: StartTime(NOW - 1000 - s.pid as u64),
+                tty: s.tty.map(Into::into),
+                args: s.args.iter().map(|a| a.to_string()).collect(),
+                cwd: s.cwd.map(PathBuf::from),
+                footprint: Bytes(s.mb * MB),
+                cpu_time_ns: 0,
+                listen_ports: s.ports.to_vec(),
+            }),
+        }
+    }
+
+    fn theirs(pid: i32, ppid: i32, path: &str) -> Proc {
+        Proc {
+            pid: Pid(pid),
+            ppid: Pid(ppid),
+            uid: 0,
+            comm: path.rsplit('/').next().unwrap().into(),
+            path: Some(path.into()),
+            own: None,
+        }
+    }
+
+    /// A terminal app holding a Claude session (whose binary was replaced on
+    /// disk, so it has no path) and a Codex session, plus an orphan dev server,
+    /// a Gradle daemon, a chat app with a helper, loose shells, a system agent
+    /// and processes of other users.
+    fn machine() -> Snapshot {
+        let procs = vec![
+            theirs(1, 0, "/sbin/launchd"),
+            theirs(700, 1, "/usr/sbin/coreaudiod"),
+            mine(spec(
+                100,
+                1,
+                "/Applications/Term.app/Contents/MacOS/Term",
+                &["Term"],
+            )),
+            theirs(101, 100, "/usr/bin/login"),
+            mine(Spec {
+                tty: Some("ttys001"),
+                ..spec(102, 101, "/bin/zsh", &["-zsh"])
+            }),
+            mine(Spec {
+                comm: "2.1.0",
+                path: None,
+                tty: Some("ttys001"),
+                cwd: Some("/home/u/proj"),
+                mb: 500,
+                ..spec(103, 102, "", &["claude", "--resume", "s-old"])
+            }),
+            mine(Spec {
+                mb: 200,
+                ..spec(104, 103, "/usr/local/bin/node", &["node", "mcp.js"])
+            }),
+            mine(spec(
+                105,
+                103,
+                "/bin/zsh",
+                &["/bin/zsh", "-c", "ramster list"],
+            )),
+            mine(spec(106, 105, "/home/u/bin/ramster", &["ramster", "list"])),
+            mine(Spec {
+                tty: Some("ttys003"),
+                ..spec(801, 100, "/bin/zsh", &["-zsh"])
+            }),
+            mine(Spec {
+                tty: Some("ttys003"),
+                cwd: Some("/home/u/other"),
+                ..spec(
+                    800,
+                    801,
+                    "/usr/local/bin/node",
+                    &["node", "/home/u/.nvm/bin/codex"],
+                )
+            }),
+            mine(spec(802, 800, "/home/u/.nvm/lib/codex/codex", &["codex"])),
+            mine(Spec {
+                ports: &[3000],
+                mb: 300,
+                ..spec(
+                    200,
+                    1,
+                    "/usr/local/bin/node",
+                    &["node", "/home/u/web/server.js"],
+                )
+            }),
+            mine(Spec {
+                mb: 50,
+                ..spec(201, 200, "/home/u/web/node_modules/esbuild", &["esbuild"])
+            }),
+            mine(Spec {
+                ports: &[40123],
+                mb: 600,
+                ..spec(
+                    300,
+                    1,
+                    "/opt/homebrew/opt/openjdk/bin/java",
+                    &[
+                        "java",
+                        "-cp",
+                        "gradle.jar",
+                        "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+                        "8.8",
+                    ],
+                )
+            }),
+            mine(Spec {
+                mb: 400,
+                ..spec(
+                    400,
+                    1,
+                    "/Applications/Chat.app/Contents/MacOS/Chat",
+                    &["Chat"],
+                )
+            }),
+            mine(Spec {
+                mb: 250,
+                ..spec(
+                    401,
+                    400,
+                    "/Applications/Chat.app/Contents/Frameworks/Chat Helper.app/Contents/MacOS/Chat Helper",
+                    &["Chat Helper"],
+                )
+            }),
+            mine(Spec {
+                tty: Some("ttys002"),
+                ..spec(500, 100, "/bin/zsh", &["-zsh"])
+            }),
+            mine(Spec {
+                tty: Some("ttys004"),
+                ..spec(501, 100, "/bin/zsh", &["-zsh"])
+            }),
+            mine(spec(
+                600,
+                1,
+                "/usr/libexec/someagent",
+                &["/usr/libexec/someagent"],
+            )),
+        ];
+        Snapshot {
+            taken_at_ms: NOW * 1000,
+            home: "/home/u".into(),
+            me: Pid(106),
+            procs: procs.into_iter().map(|p| (p.pid, p)).collect(),
+            host: Host {
+                ram: Bytes(24 << 30),
+                wired: Bytes(8 << 30),
+                compressed: Bytes(0),
+                free: Bytes(1 << 30),
+                swap_used: Bytes(0),
+                swap_total: Bytes(0),
+                boot_time: NOW - 2 * DAY,
+                gpu_alloc: None,
+            },
+            zones: vec![
+                Zone {
+                    name: "data.kalloc.1024".into(),
+                    elem_size: 1024,
+                    in_use: 1 << 20,
+                },
+                Zone {
+                    name: "data_shared.kalloc.1024".into(),
+                    elem_size: 1024,
+                    in_use: 1000,
+                },
+                Zone {
+                    name: "vm.objects".into(),
+                    elem_size: 1024,
+                    in_use: 1 << 30,
+                },
+            ],
+        }
+    }
+
+    fn key(snap: &Snapshot, pid: i32) -> ProcKey {
+        ProcKey {
+            pid: Pid(pid),
+            start: snap.procs[&Pid(pid)].own.as_ref().unwrap().start,
+        }
+    }
+
+    fn item<'a>(inv: &'a Inventory, id: &str) -> &'a Item {
+        let id: ItemId = id.parse().unwrap();
+        inv.items
+            .iter()
+            .find(|i| i.id == id)
+            .unwrap_or_else(|| panic!("no item {id}"))
+    }
+
+    fn pids(item: &Item) -> Vec<i32> {
+        let mut pids: Vec<i32> = item.members.iter().map(|k| k.pid.0).collect();
+        pids.sort();
+        pids
+    }
+
+    #[test]
+    fn groups_a_hand_built_machine_into_items() {
+        let now = machine();
+        let session_meta = AgentMeta {
+            session_id: Some("s-new".into()),
+            status: Some("busy".into()),
+            status_since: Some(NOW - 30),
+            last_message_at: Some(NOW - 3600),
+            title: Some("Fix  the\nbuild".into()),
+        };
+        let agents = HashMap::from([(Pid(103), session_meta.clone())]);
+        let inv = build(&now, None, &agents);
+        let id = |pid| ItemId::Tree(key(&now, pid)).to_string();
+
+        let session = item(&inv, &id(103));
+        assert_eq!(session.kind, Kind::AgentSession);
+        assert_eq!(pids(session), [103, 104, 105, 106]);
+        assert_eq!(session.footprint, Bytes((500 + 200 + 10 + 10) * MB));
+        assert_eq!(session.title, "Fix the build");
+        assert_eq!(session.idle_secs, Some(3600));
+        assert_eq!(session.agent, Some(session_meta));
+        assert_eq!(session.host.as_deref(), Some("Term"));
+        assert_eq!(session.protected, Some(Protected::CurrentSession));
+
+        let codex = item(&inv, &id(800));
+        assert_eq!(codex.kind, Kind::AgentSession);
+        assert_eq!(pids(codex), [800, 802]);
+        assert_eq!(codex.title, "~/other");
+        assert_eq!(codex.idle_secs, None);
+        assert_eq!(codex.protected, None);
+
+        let server = item(&inv, &id(200));
+        assert_eq!(server.kind, Kind::DevServer);
+        assert_eq!(pids(server), [200, 201]);
+        assert_eq!(server.ports, [3000]);
+        assert_eq!(server.host.as_deref(), Some("launchd"));
+        assert_eq!(server.title, "node ~/web/server.js");
+
+        let gradle = item(&inv, &id(300));
+        assert_eq!(gradle.kind, Kind::Daemon);
+        assert_eq!(pids(gradle), [300]);
+
+        let chat = item(&inv, "app:Chat");
+        assert_eq!(chat.kind, Kind::App);
+        assert_eq!(pids(chat), [400, 401]);
+        assert_eq!(chat.footprint, Bytes(650 * MB));
+        assert_eq!(chat.protected, None);
+
+        let terminal = item(&inv, "app:Term");
+        assert_eq!(pids(terminal), [100]);
+        assert_eq!(terminal.protected, Some(Protected::CurrentSession));
+
+        let shells = item(&inv, "group:zsh");
+        assert_eq!(shells.kind, Kind::System);
+        assert_eq!(pids(shells), [102, 500, 501, 801]);
+        let agent = item(&inv, "group:someagent");
+        assert_eq!(agent.kind, Kind::System);
+        assert_eq!(agent.protected, Some(Protected::NotOurs));
+
+        assert_eq!(inv.other_users_procs, 3);
+        let mut listed: Vec<i32> = inv.items.iter().flat_map(pids).collect();
+        listed.sort();
+        let mut expected: Vec<i32> = now
+            .procs
+            .values()
+            .filter(|p| p.uid == 501)
+            .map(|p| p.pid.0)
+            .collect();
+        expected.sort();
+        assert_eq!(listed, expected, "every own process in exactly one item");
+
+        let order: Vec<(Kind, u64)> = inv.items.iter().map(|i| (i.kind, i.footprint.0)).collect();
+        let mut sorted = order.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        assert_eq!(order, sorted);
+        assert_eq!(inv.items[0].kind, Kind::AgentSession);
+        assert_eq!(inv.items.last().unwrap().kind, Kind::System);
+    }
+
+    #[test]
+    fn idle_falls_back_to_status_time_and_title_to_cwd() {
+        let now = machine();
+        let agents = HashMap::from([(
+            Pid(103),
+            AgentMeta {
+                status: Some("idle".into()),
+                status_since: Some(NOW - 50),
+                ..AgentMeta::default()
+            },
+        )]);
+        let inv = build(&now, None, &agents);
+        let session = item(&inv, &ItemId::Tree(key(&now, 103)).to_string());
+        assert_eq!(session.idle_secs, Some(50));
+        assert_eq!(session.title, "~/proj");
+
+        let busy = HashMap::from([(
+            Pid(103),
+            AgentMeta {
+                status: Some("busy".into()),
+                status_since: Some(NOW - 50),
+                ..AgentMeta::default()
+            },
+        )]);
+        let inv = build(&now, None, &busy);
+        assert_eq!(
+            item(&inv, &ItemId::Tree(key(&now, 103)).to_string()).idle_secs,
+            None
+        );
+    }
+
+    #[test]
+    fn cpu_is_a_rate_between_snapshots_of_the_same_process() {
+        let mut prev = machine();
+        let mut now = machine();
+        prev.taken_at_ms -= 250;
+        let cpu = |snap: &mut Snapshot, pid: i32, ns: u64| {
+            snap.procs
+                .get_mut(&Pid(pid))
+                .unwrap()
+                .own
+                .as_mut()
+                .unwrap()
+                .cpu_time_ns = ns;
+        };
+        cpu(&mut prev, 200, 1_000_000_000);
+        cpu(&mut now, 200, 1_125_000_000);
+        prev.procs.remove(&Pid(201));
+        cpu(&mut now, 201, 900_000_000);
+        cpu(&mut prev, 300, 0);
+        cpu(&mut now, 300, 5_000_000_000);
+        prev.procs
+            .get_mut(&Pid(300))
+            .unwrap()
+            .own
+            .as_mut()
+            .unwrap()
+            .start = StartTime(1);
+
+        let inv = build(&now, Some(&prev), &HashMap::new());
+        let rate = |pid| item(&inv, &ItemId::Tree(key(&now, pid)).to_string()).cpu_pct;
+        assert!((rate(200) - 50.0).abs() < 0.01, "{}", rate(200));
+        assert_eq!(rate(300), 0.0, "a reused pid is a new process");
+        assert_eq!(build(&now, None, &HashMap::new()).items[0].cpu_pct, 0.0);
+    }
+
+    #[test]
+    fn reports_the_kernel_leak_from_one_gib() {
+        let mut now = machine();
+        let leak = build(&now, None, &HashMap::new()).leak.unwrap();
+        assert_eq!(leak.zone, "data.kalloc.1024");
+        assert_eq!(leak.bytes, Bytes(1 << 30));
+        assert_eq!(leak.bytes_per_day, Bytes(1 << 29));
+
+        now.zones[0].in_use = (1 << 20) - 1;
+        assert_eq!(build(&now, None, &HashMap::new()).leak, None);
+
+        now.zones[1].in_use = 2 << 20;
+        let leak = build(&now, None, &HashMap::new()).leak.unwrap();
+        assert_eq!(leak.zone, "data_shared.kalloc.1024");
+    }
+
+    #[test]
+    fn item_ids_round_trip_through_text() {
+        let now = machine();
+        for item in build(&now, None, &HashMap::new()).items {
+            assert_eq!(item.id.to_string().parse::<ItemId>(), Ok(item.id.clone()));
+            assert_eq!(
+                serde_json::to_value(&item).unwrap()["id"],
+                item.id.to_string()
+            );
+        }
+        assert_eq!(
+            "tree:12@345".parse::<ItemId>().map(|id| id.to_string()),
+            Ok("tree:12@345".to_owned())
+        );
+        assert_eq!(
+            "app:Google Chrome".parse::<ItemId>(),
+            Ok(ItemId::App("Google Chrome".into()))
+        );
+        for bad in ["tree:12", "tree:x@1", "app:", "group", "pid:12"] {
+            assert!(bad.parse::<ItemId>().is_err(), "{bad}");
+        }
+    }
+}

@@ -9,6 +9,7 @@ use crate::model::{Bytes, OwnProc, Pid, Proc, StartTime};
 use super::{c_path, c_text, sysctl_value};
 
 const NODEV: libc::dev_t = -1;
+const SZOMB: c_char = 5;
 const PROC_PIDFDSOCKETINFO: c_int = 3;
 const SOCKINFO_TCP: c_int = 2;
 const TSI_S_LISTEN: c_int = 1;
@@ -25,7 +26,9 @@ pub fn read() -> HashMap<Pid, Proc> {
                 uid: k.e_ucred_uid,
                 comm: c_text(&k.p_comm),
                 path: pid_path(k.p_pid),
-                own: (k.e_ucred_uid == uid).then(|| own.read(k)).flatten(),
+                own: (k.e_ucred_uid == uid && k.p_stat != SZOMB)
+                    .then(|| own.read(k))
+                    .flatten(),
             };
             (proc.pid, proc)
         })
@@ -76,7 +79,9 @@ fn kinfo_all() -> Vec<KinfoProc> {
 #[repr(C)]
 struct KinfoProc {
     p_starttime: libc::timeval,
-    _gap0: [u8; 24],
+    _gap0: [u8; 20],
+    p_stat: c_char,
+    _gap0b: [u8; 3],
     p_pid: c_int,
     _gap1: [u8; 199],
     p_comm: [c_char; 17],
@@ -90,6 +95,7 @@ struct KinfoProc {
 }
 
 const _: () = assert!(size_of::<KinfoProc>() == 648);
+const _: () = assert!(offset_of!(KinfoProc, p_stat) == 36);
 const _: () = assert!(offset_of!(KinfoProc, p_pid) == 40);
 const _: () = assert!(offset_of!(KinfoProc, p_comm) == 243);
 const _: () = assert!(offset_of!(KinfoProc, e_ucred_uid) == 420);
