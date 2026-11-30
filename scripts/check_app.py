@@ -11,7 +11,7 @@ import subprocess
 import time
 
 import _common
-from _common import check, items, one, run_checks, src_texts
+from _common import check, items, one, run_checks, subprocess_users
 
 CANDIDATES = ["Chess", "Stickies", "Calculator", "Dictionary"]
 
@@ -96,8 +96,8 @@ def main():
     wrong = [i["title"] for i in ordinary if i.get("protected") == "not_ours"]
     check("no /Applications app is marked not_ours", bool(ordinary) and not wrong, "%d apps, wrong %s" % (len(ordinary), wrong))
 
-    spawns = [os.path.basename(rel) for rel, text in src_texts() if rel.endswith(".rs") and "Command::new" in text]
-    check("no subprocess in src", not spawns, ", ".join(spawns) or "none")
+    spawns = subprocess_users()
+    check("no subprocess outside src/cmux.rs", not spawns, ", ".join(spawns) or "none")
 
 
 if __name__ == "__main__":

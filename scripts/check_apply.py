@@ -9,7 +9,7 @@ Exits 1 if any check fails.
 import sys
 import time
 
-from _common import alive, apply, check, children, item_of, items, one, orphan, ramster, run_checks, src_texts
+from _common import alive, apply, check, children, item_of, items, one, orphan, ramster, run_checks, src_texts, subprocess_users
 
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(600)"]
 PARENT = [sys.executable, "-c", "import subprocess, time; subprocess.Popen(['/bin/sleep', '600']); time.sleep(600)"]
@@ -129,9 +129,9 @@ def main():
         check("current session item found", False, "no agent_session marked current_session")
 
     sources = list(src_texts())
-    spawns = [rel for rel, text in sources if "Command::new" in text]
+    spawns = subprocess_users()
     unsafe = [rel for rel, text in sources if "unsafe" in text and not rel.startswith("src/sys/")]
-    check("no subprocess in src", not spawns, ", ".join(spawns) or "none")
+    check("no subprocess outside src/cmux.rs", not spawns, ", ".join(spawns) or "none")
     check("unsafe only under src/sys", not unsafe, ", ".join(unsafe) or "none")
 
 

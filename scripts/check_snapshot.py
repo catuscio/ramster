@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from _common import BIN, check, free_port, run_checks, src_texts, temp_dir, wait_port
+from _common import BIN, check, free_port, run_checks, subprocess_users, temp_dir, wait_port
 
 
 def sh(*cmd):
@@ -129,8 +129,8 @@ def main():
         child.terminate()
         child.wait()
 
-    spawns = [rel for rel, text in src_texts() if rel.endswith(".rs") and "Command::new" in text]
-    check("no subprocess in src", not spawns, ", ".join(spawns) or "none")
+    spawns = subprocess_users()
+    check("no subprocess outside src/cmux.rs", not spawns, ", ".join(spawns) or "none")
 
 
 if __name__ == "__main__":

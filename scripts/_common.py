@@ -31,6 +31,16 @@ NEUTRAL = {
 }
 
 
+# The one module allowed to start another program: it runs the cmux command-line tool.
+SUBPROCESS_ALLOWED = ("src/cmux.rs",)
+
+
+def subprocess_users():
+    """Source files outside the allowed module that start another program."""
+    return [rel for rel, text in src_texts()
+            if rel.endswith(".rs") and rel not in SUBPROCESS_ALLOWED and "Command::new" in text]
+
+
 def src_texts():
     """(path relative to ROOT, text) for every file under src/."""
     for base, _, files in os.walk(os.path.join(ROOT, "src")):
