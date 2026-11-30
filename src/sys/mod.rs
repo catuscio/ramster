@@ -1,0 +1,83 @@
+mod gpu;
+mod host;
+mod procs;
+mod zones;
+
+use std::ffi::{CStr, c_char};
+use std::mem::{MaybeUninit, size_of};
+use std::path::PathBuf;
+use std::ptr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use libc::{kern_return_t, mach_port_t};
+
+use crate::model::{Pid, Snapshot};
+
+pub fn snapshot() -> Snapshot {
+    let host = HostPort::new();
+    Snapshot {
+        taken_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        me: Pid(std::process::id() as i32),
+        procs: procs::read(),
+        host: host::read(host.0),
+        zones: zones::read(host.0),
+    }
+}
+
+unsafe extern "C" {
+    static mach_task_self_: mach_port_t;
+    fn mach_host_self() -> mach_port_t;
+    fn mach_port_deallocate(task: mach_port_t, name: mach_port_t) -> kern_return_t;
+}
+
+/// `mach_host_self` adds a send-right reference on every call; dropping this releases it.
+struct HostPort(mach_port_t);
+
+impl HostPort {
+    fn new() -> Self {
+        Self(unsafe { mach_host_self() })
+    }
+}
+
+impl Drop for HostPort {
+    fn drop(&mut self) {
+        unsafe { mach_port_deallocate(task_self(), self.0) };
+    }
+}
+
+fn task_self() -> mach_port_t {
+    unsafe { mach_task_self_ }
+}
+
+fn c_text(chars: &[c_char]) -> String {
+    let bytes: Vec<u8> = chars
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn c_path(chars: &[c_char]) -> Option<PathBuf> {
+    let text = c_text(chars);
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+/// `T` must be the plain C type the named sysctl returns.
+fn sysctl_value<T>(name: &CStr) -> T {
+    let mut out = MaybeUninit::<T>::zeroed();
+    let mut size = size_of::<T>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            out.as_mut_ptr().cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    assert!(rc == 0 && size == size_of::<T>(), "sysctl {name:?} failed");
+    unsafe { out.assume_init() }
+}
