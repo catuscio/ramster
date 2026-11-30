@@ -39,10 +39,13 @@ impl FromStr for Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
-    /// No item has this id now.
+    /// The id names nothing alive now.
     Gone,
     /// The pid belongs to a process with another start time: it was reused.
     Stale,
+    /// The id names a live process of ours that belongs to an item without
+    /// being its root, such as a child inside a session.
+    NotAnItem,
     /// The action is not in `Kind::actions()` for the item's kind.
     NotAllowed,
     CurrentSession,
@@ -90,10 +93,45 @@ pub enum Outcome {
     Survived {
         pids: Vec<Pid>,
     },
+    /// A dry run: `pids` are the targets a real run would signal, in order.
+    WouldRun {
+        pids: Vec<Pid>,
+    },
     Kept,
     Refused {
         reason: Refusal,
     },
+}
+
+impl Outcome {
+    /// `apply` exits 0 only when every outcome succeeded. A `gone` id counts:
+    /// what it named has already ended.
+    pub fn succeeded(&self) -> bool {
+        matches!(
+            self,
+            Outcome::Done { .. }
+                | Outcome::WouldRun { .. }
+                | Outcome::Kept
+                | Outcome::Refused {
+                    reason: Refusal::Gone
+                }
+        )
+    }
+}
+
+impl Decision {
+    /// The outcome of a refusal or a `keep`; `ran` gives it for a decision
+    /// that signals its targets.
+    fn outcome(&self, ran: impl FnOnce(&[ProcKey]) -> Outcome) -> Outcome {
+        match self {
+            Decision::Refused { reason } => Outcome::Refused { reason: *reason },
+            Decision::Run {
+                action: Action::Keep,
+                ..
+            } => Outcome::Kept,
+            Decision::Run { targets, .. } => ran(targets),
+        }
+    }
 }
 
 /// One decision per request, in request order. `inventory` must be built from
@@ -153,13 +191,12 @@ impl Guard<'_> {
         let ItemId::Tree(key) = id else {
             return Err(Refusal::Gone);
         };
-        match self
-            .snapshot
-            .procs
-            .get(&key.pid)
-            .and_then(|p| p.own.as_ref())
-        {
+        let Some(proc) = self.snapshot.procs.get(&key.pid) else {
+            return Err(Refusal::Gone);
+        };
+        match &proc.own {
             Some(own) if own.start != key.start => Err(Refusal::Stale),
+            Some(_) if Some(proc.uid) == self.my_uid => Err(Refusal::NotAnItem),
             _ => Err(Refusal::Gone),
         }
     }
@@ -213,13 +250,8 @@ pub fn execute(decisions: &[Decision], wait: Duration, force: bool) -> Vec<Outco
 
     decisions
         .iter()
-        .map(|d| match d {
-            Decision::Refused { reason } => Outcome::Refused { reason: *reason },
-            Decision::Run {
-                action: Action::Keep,
-                ..
-            } => Outcome::Kept,
-            Decision::Run { targets, .. } => {
+        .map(|d| {
+            d.outcome(|targets| {
                 let alive = pids(targets, &left);
                 if alive.is_empty() {
                     Outcome::Done {
@@ -228,7 +260,20 @@ pub fn execute(decisions: &[Decision], wait: Duration, force: bool) -> Vec<Outco
                 } else {
                     Outcome::Survived { pids: alive }
                 }
-            }
+            })
+        })
+        .collect()
+}
+
+/// What `execute` would report, signalling nothing: `would_run` with every
+/// target in order where a real run would signal.
+pub fn preview(decisions: &[Decision]) -> Vec<Outcome> {
+    decisions
+        .iter()
+        .map(|d| {
+            d.outcome(|targets| Outcome::WouldRun {
+                pids: targets.iter().map(|k| k.pid).collect(),
+            })
         })
         .collect()
 }
@@ -269,7 +314,7 @@ mod tests {
         Snapshot, StartTime,
     };
 
-    use super::{Decision, Refusal, Request, plan};
+    use super::{Decision, Outcome, Refusal, Request, plan, preview};
 
     const T0: u64 = 1_900_000_000;
     const UID: u32 = 501;
@@ -448,7 +493,6 @@ mod tests {
                 &format!("{}=kill", ItemId::Tree(key(999))),
                 &format!("{}=kill", ItemId::Tree(key(205))),
                 &format!("{}=kill", ItemId::Tree(key(204))),
-                &format!("{}=kill", ItemId::Tree(key(201))),
                 "app:Gone=keep",
                 "group:gone=kill",
             ],
@@ -462,9 +506,52 @@ mod tests {
                 refused(Refusal::Gone),
                 refused(Refusal::Gone),
                 refused(Refusal::Gone),
-                refused(Refusal::Gone),
             ]
         );
+    }
+
+    #[test]
+    fn refuses_a_live_member_of_an_item_as_not_an_item() {
+        let decisions = decide(
+            &machine(),
+            &[
+                &format!("{}=kill", tree(201)),
+                &format!("{}=keep", tree(202)),
+                &format!("{}=close", tree(ME)),
+            ],
+        );
+        assert_eq!(decisions, vec![refused(Refusal::NotAnItem); 3]);
+    }
+
+    #[test]
+    fn a_dry_run_names_the_targets_and_keeps_keeps_and_refusals() {
+        let decisions = decide(
+            &machine(),
+            &[
+                &format!("{}=kill", tree(200)),
+                &format!("{}=keep", tree(300)),
+                &format!("{}=kill", tree(201)),
+                &format!("{}=close", tree(103)),
+            ],
+        );
+        let outcomes = preview(&decisions);
+        assert_eq!(
+            outcomes,
+            [
+                Outcome::WouldRun {
+                    pids: [200, 201, 203, 202, 206].map(Pid).to_vec(),
+                },
+                Outcome::Kept,
+                Outcome::Refused {
+                    reason: Refusal::NotAnItem,
+                },
+                Outcome::Refused {
+                    reason: Refusal::CurrentSession,
+                },
+            ]
+        );
+        let succeeded: Vec<bool> = outcomes.iter().map(Outcome::succeeded).collect();
+        assert_eq!(succeeded, [true, true, false, false]);
     }
 
     #[test]

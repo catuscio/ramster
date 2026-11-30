@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::act::{self, Outcome, Refusal, Request};
+use crate::act::{self, Outcome, Request};
 use crate::model::{Action, Bytes, Inventory, Item, ItemId, Kind, Pid, Protected};
 use crate::{agents, inventory, sys};
 
@@ -16,7 +16,8 @@ const CPU_WINDOW: Duration = Duration::from_millis(250);
 const SYSTEM_ROWS: usize = 8;
 const TITLE_CHARS: usize = 100;
 const DEFAULT_WAIT: Duration = Duration::from_secs(10);
-pub const APPLY_USAGE: &str = "ramster apply [--force] [--wait <secs>] [--json] <id>=<action> ...";
+pub const APPLY_USAGE: &str =
+    "ramster apply [--dry-run] [--force] [--wait <secs>] [--json] <id>=<action> ...";
 
 pub fn list(json: bool) -> ExitCode {
     let started = Instant::now();
@@ -32,8 +33,8 @@ pub fn list(json: bool) -> ExitCode {
     }
 }
 
-/// Exits 0 when every request is done, kept or refused as gone, 1 otherwise,
-/// and 2 without acting when any argument is wrong.
+/// Exits 0 when every outcome succeeded (`Outcome::succeeded`), 1 otherwise,
+/// and 2 without acting when any argument is wrong. `--dry-run` signals nothing.
 pub fn apply(args: &[&str]) -> ExitCode {
     let args = match ApplyArgs::parse(args) {
         Ok(args) => args,
@@ -45,7 +46,11 @@ pub fn apply(args: &[&str]) -> ExitCode {
     let snapshot = sys::snapshot();
     let inventory = inventory::build(&snapshot, None, &HashMap::new());
     let decisions = act::plan(&inventory, &snapshot, &args.requests);
-    let outcomes = act::execute(&decisions, args.wait, args.force);
+    let outcomes = if args.dry_run {
+        act::preview(&decisions)
+    } else {
+        act::execute(&decisions, args.wait, args.force)
+    };
     let reports: Vec<Report> = args
         .requests
         .iter()
@@ -67,16 +72,7 @@ pub fn apply(args: &[&str]) -> ExitCode {
     };
     if printed != ExitCode::SUCCESS {
         printed
-    } else if reports.iter().all(|r| {
-        matches!(
-            r.outcome,
-            Outcome::Done { .. }
-                | Outcome::Kept
-                | Outcome::Refused {
-                    reason: Refusal::Gone
-                }
-        )
-    }) {
+    } else if reports.iter().all(|r| r.outcome.succeeded()) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -89,6 +85,7 @@ struct ApplyArgs {
     wait: Duration,
     force: bool,
     json: bool,
+    dry_run: bool,
 }
 
 impl ApplyArgs {
@@ -98,12 +95,14 @@ impl ApplyArgs {
             wait: DEFAULT_WAIT,
             force: false,
             json: false,
+            dry_run: false,
         };
         let mut args = args.iter();
         while let Some(&arg) = args.next() {
             match arg {
                 "--force" => parsed.force = true,
                 "--json" => parsed.json = true,
+                "--dry-run" => parsed.dry_run = true,
                 "--wait" => {
                     let secs = args.next().ok_or("--wait needs a number of seconds")?;
                     let secs = secs
@@ -146,6 +145,9 @@ impl Report<'_> {
                 "{head}: survived, still running {} (--force sends SIGKILL)",
                 pids(alive)
             ),
+            Outcome::WouldRun { pids: targets } => {
+                format!("{head}: would run, signalling {}", pids(targets))
+            }
             Outcome::Kept => format!("{head}: kept"),
             Outcome::Refused { reason } => format!("{head}: refused, {reason}"),
         }
@@ -327,6 +329,7 @@ mod tests {
             "3",
             "app:Slack=keep",
             "--force",
+            "--dry-run",
         ])
         .unwrap();
         let requests: Vec<String> = args
@@ -336,11 +339,11 @@ mod tests {
             .collect();
         assert_eq!(requests, ["tree:12@345=kill", "app:Slack=keep"]);
         assert_eq!(args.wait, Duration::from_secs(3));
-        assert!(args.force && args.json);
+        assert!(args.force && args.json && args.dry_run);
 
         let plain = ApplyArgs::parse(&["group:zsh=keep"]).unwrap();
         assert_eq!(plain.wait, Duration::from_secs(10));
-        assert!(!plain.force && !plain.json);
+        assert!(!plain.force && !plain.json && !plain.dry_run);
     }
 
     #[test]
@@ -353,7 +356,8 @@ mod tests {
             &["tree:12@345=kill", "--wait"],
             &["tree:12@345=kill", "--wait", "-1"],
             &["tree:12@345=kill", "--wait", "2.5"],
-            &["tree:12@345=kill", "--dry-run"],
+            &["tree:12@345=kill", "--dry"],
+            &["--dry-run"],
             &["tree:12@345=kill", "tree:12@345=keep"],
         ] {
             assert!(ApplyArgs::parse(bad).is_err(), "{bad:?}");

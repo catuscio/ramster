@@ -87,6 +87,21 @@ def main():
     pid_id = item_id(parent)
     time.sleep(0.5)
     kids = children(parent)
+
+    # a dry run names the targets and signals nothing
+    code, res = apply("--dry-run", "%s=kill" % pid_id)
+    r = one(res)
+    check("dry run reports targets", code == 0 and r.get("outcome") == "would_run" and r.get("pids") == [parent] + kids,
+          "exit %d %s" % (code, r))
+    check("dry run signals nothing", alive(parent) and all(alive(k) for k in kids))
+
+    # a live member of an item is not an item itself: it must not read as "gone"
+    member = next(m for i in items() if i["id"] == pid_id for m in i["members"] if m["pid"] != parent)
+    code, res = apply("tree:%d@%d=kill" % (member["pid"], member["start"]))
+    r = one(res)
+    check("member pid is not_an_item, exit 1", code == 1 and r.get("reason") == "not_an_item" and alive(member["pid"]),
+          "exit %d %s" % (code, r))
+
     code, res = apply("--wait", "5", "%s=kill" % pid_id)
     r = one(res)
     check("tree kill is done", code == 0 and r.get("outcome") == "done", "exit %d %s" % (code, r))
